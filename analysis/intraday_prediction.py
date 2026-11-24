@@ -64,11 +64,17 @@ from config.tz import MARKET_TZ, now_et_iso
 # them keeps the ensemble/validation logic identical between daily and intraday
 # without editing analysis/ml_prediction.py.
 from analysis.ml_prediction import (
+    _directional_accuracy,
     _filter_directional,
+    _fit_predict_proba,
     _gbc_config,
     _jsonl_lock,
     _logreg_config,
+    _majority_class_baseline,
     _price_sanity_error,
+    _read_jsonl,
+    _UNSET,
+    _reliability_from_holdout,
     _rf_config,
     _rewrite_jsonl_atomic,
     _run_walk_forward,
@@ -81,6 +87,7 @@ from analysis.ml_prediction import (
     select_hyperparams,
     select_rf_hyperparams,
 )
+from config.settings import HOLDOUT_FRACTION, MIN_HOLDOUT_SAMPLES
 from data.feature_engineering import class_balance_check
 
 logger = logging.getLogger(__name__)
@@ -143,6 +150,7 @@ SIGMA_MULTIPLE: float = 0.75
 MIN_ROWS_REQUIRED: int = 200
 MIN_DIRECTIONAL_SAMPLES: int = 150
 _SEARCH_N_SPLITS: int = 4
+_FULL_N_SPLITS: int = 10  # full walk-forward for reporting; see ml_prediction
 _MIN_SEARCH_ACCURACY: float = 0.50
 
 # Bump whenever the feature normalization changes in a way that makes an
@@ -296,16 +304,7 @@ def get_version_history(ticker: str, interval: str = DEFAULT_INTERVAL) -> pd.Dat
     if not path.exists():
         return pd.DataFrame(columns=_VERSION_HISTORY_COLUMNS)
 
-    records = []
-    with open(path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                records.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+    records = _read_jsonl(path)
     if not records:
         return pd.DataFrame(columns=_VERSION_HISTORY_COLUMNS)
 
@@ -594,6 +593,7 @@ def build_intraday_features(
     sigma_multiple: float = 0.75,
     vol_window: Optional[int] = None,
     interval: str = DEFAULT_INTERVAL,
+    featured: Optional[pd.DataFrame] = None,
 ) -> Tuple[pd.DataFrame, pd.Series, Dict[str, Any]]:
     """
     Build (X, y, label_info) for intraday training.
@@ -603,6 +603,10 @@ def build_intraday_features(
 
     `vol_window` defaults to five sessions' worth of bars for `interval`, which
     keeps the trailing volatility estimate comparable across bar sizes.
+
+    `featured` is an optional precomputed `_add_intraday_features(_to_market_tz(df))`.
+    Features do not depend on the label scheme, so a caller building labels for
+    several horizons over the same frame can compute them once and pass them in.
     """
     if df is None or len(df) < MIN_ROWS_REQUIRED:
         raise ValueError(
@@ -615,7 +619,8 @@ def build_intraday_features(
 
     market_df = _to_market_tz(df)
     labels, info = build_intraday_labels(market_df, horizon_bars, sigma_multiple, vol_window)
-    featured = _add_intraday_features(market_df)
+    if featured is None:
+        featured = _add_intraday_features(market_df)
 
     X_raw = featured[INTRADAY_FEATURE_NAMES]
     y_raw = labels.reindex(X_raw.index)
@@ -661,7 +666,9 @@ def normalize_intraday_features(X: pd.DataFrame, window: int) -> pd.DataFrame:
     return result.astype("float32").fillna(0.0)
 
 
-def _normalized_feature_frame(df: pd.DataFrame, norm_window: int) -> pd.DataFrame:
+def _normalized_feature_frame(
+    df: pd.DataFrame, norm_window: int, featured: Optional[pd.DataFrame] = None,
+) -> pd.DataFrame:
     """
     The one place the normalized feature matrix is built, for training *and*
     inference. Both paths must normalize over the same population or the
@@ -675,8 +682,9 @@ def _normalized_feature_frame(df: pd.DataFrame, norm_window: int) -> pd.DataFram
     mapped to a different z-score in each path — off by ~0.5 sd on 39% of bars.
     Rows are filtered *after* normalizing now, never before.
     """
-    market_df = _to_market_tz(df)
-    featured = _add_intraday_features(market_df)[INTRADAY_FEATURE_NAMES]
+    if featured is None:
+        featured = _add_intraday_features(_to_market_tz(df))
+    featured = featured[INTRADAY_FEATURE_NAMES]
     featured = featured.replace([np.inf, -np.inf], np.nan).ffill().dropna()
     return normalize_intraday_features(featured, window=norm_window)
 
@@ -733,11 +741,15 @@ def assess_tradeability(
 
 def load_intraday_history(ticker: str, interval: str = DEFAULT_INTERVAL) -> Optional[pd.DataFrame]:
     """Fetch the maximum intraday history the provider allows for `interval`."""
-    from data.price_data import get_price_history
+    from data.price_data import drop_incomplete_bars, get_price_history
     from analysis.indicators import calculate_indicators
 
     spec = INTERVAL_SPECS[_interval_tag(interval)]
     raw = get_price_history(ticker, period=spec["max_period"], interval=interval)
+    # The provider includes the bar that is still forming. Its volume and range
+    # cover only part of the bar, so it is out of distribution for the model,
+    # and its Close is not the price the label is measured from.
+    raw = drop_incomplete_bars(raw, _interval_tag(interval))
     if raw is None or raw.empty:
         logger.warning("load_intraday_history: no %s data for %s", interval, ticker)
         return None
@@ -776,7 +788,10 @@ def select_intraday_label_scheme(
     # candidate's filtered subset. Candidates differ only in how they label
     # bars, so the feature z-scores are shared — and normalizing the full frame
     # is what keeps them comparable to inference (_normalized_feature_frame).
-    normed_full = _normalized_feature_frame(df, norm_window)
+    # Features depend only on the bars, not on the label scheme, so they are
+    # computed once here and shared by every candidate below.
+    featured = _add_intraday_features(_to_market_tz(df))
+    normed_full = _normalized_feature_frame(df, norm_window, featured=featured)
 
     # One loop, not two. sigma_multiple is fixed at SIGMA_MULTIPLE so every
     # candidate is graded on the same exam and their accuracies are comparable.
@@ -786,6 +801,7 @@ def select_intraday_label_scheme(
             X, y, info = build_intraday_features(
                 df, ticker=ticker, horizon_bars=horizon_bars,
                 sigma_multiple=sigma_multiple, interval=interval,
+                featured=featured,
             )
         except ValueError as exc:
             logger.debug(
@@ -835,7 +851,7 @@ def select_intraday_label_scheme(
         )
         X, y, info = build_intraday_features(
             df, ticker=ticker, horizon_bars=5, sigma_multiple=SIGMA_MULTIPLE,
-            interval=interval,
+            interval=interval, featured=featured,
         )
         X_dir, y_dir = _filter_directional(X, y)
         X_dir, y_dir = _align_to_normalized(normed_full, X_dir, y_dir)
@@ -869,6 +885,119 @@ def select_intraday_label_scheme(
 
 # ── Train ────────────────────────────────────────────────────────────────────
 
+def _holdout_split_point(df: pd.DataFrame) -> Optional[pd.Timestamp]:
+    """
+    Last bar the searches may see, or None when there is too little history to
+    spare a holdout.
+
+    The split is moved back to a session boundary. Labels never cross a
+    session (build_intraday_labels masks that), so a training row's forward
+    window always ends inside its own session, and a holdout that starts at the
+    next session cannot overlap any training label. No extra purge is needed.
+    """
+    market_idx = _to_market_tz(df).index
+    split_idx = int(len(df) * (1 - HOLDOUT_FRACTION))
+    if split_idx < MIN_ROWS_REQUIRED or split_idx >= len(df):
+        return None
+    sessions = _session_ids(market_idx)
+    first_holdout_session = sessions.iloc[split_idx]
+    in_search = sessions < first_holdout_session
+    if int(in_search.sum()) < MIN_ROWS_REQUIRED or bool(in_search.all()):
+        return None
+    return df.index[int(in_search.sum()) - 1]
+
+
+def _evaluate_intraday_holdout(
+    df: pd.DataFrame,
+    ticker: str,
+    interval: str,
+    horizon_bars: int,
+    sigma_multiple: float,
+    xgb_cfg: Dict[str, Any],
+    rf_cfg: Dict[str, Any],
+    ensemble_weights: Dict[str, float],
+    search_end: pd.Timestamp,
+) -> Dict[str, Any]:
+    """
+    Fit on bars through `search_end`, score the untouched later sessions once.
+
+    Intraday twin of ml_prediction._evaluate_on_holdout. The label horizon, both
+    hyperparameter grids and the ensemble weights were all picked by maximizing
+    the walk-forward score, so that score is an upper bound. This is the number
+    no search stage saw. Returns the same keys as the daily version, plus the
+    full-history (X, y) so the final fit can reuse them.
+    """
+    out: Dict[str, Any] = {
+        "accuracy": None, "n": 0, "baseline_accuracy": None,
+        "edge_over_baseline": None, "ci95_halfwidth": None, "reason": None,
+        "holdout_start": None, "X_full": None, "y_full": None,
+    }
+    norm_window = INTERVAL_SPECS[interval]["bars_per_session"] * 10
+    try:
+        featured = _add_intraday_features(_to_market_tz(df))
+        X_all, y_all, _info = build_intraday_features(
+            df, ticker=ticker, horizon_bars=horizon_bars,
+            sigma_multiple=sigma_multiple, interval=interval, featured=featured,
+        )
+        X_dir, y_dir = _filter_directional(X_all, y_all)
+        normed_full = _normalized_feature_frame(df, norm_window, featured=featured)
+        X_norm, y_dir = _align_to_normalized(normed_full, X_dir, y_dir)
+    except (ValueError, KeyError) as exc:
+        out["reason"] = f"Could not build holdout features: {exc}"
+        return out
+    out["X_full"], out["y_full"] = X_norm, y_dir
+
+    end_ts = pd.Timestamp(search_end)
+    end_ts = end_ts.tz_localize(MARKET_TZ) if end_ts.tz is None else end_ts.tz_convert(MARKET_TZ)
+    train_mask = X_norm.index <= end_ts
+    test_mask = X_norm.index > end_ts
+    n_train, n_test = int(train_mask.sum()), int(test_mask.sum())
+    out["n"] = n_test
+    if n_test:
+        out["holdout_start"] = X_norm.index[test_mask][0].isoformat()
+    if n_train < MIN_DIRECTIONAL_SAMPLES:
+        out["reason"] = f"Only {n_train} rows before the holdout split — need >={MIN_DIRECTIONAL_SAMPLES}."
+        return out
+    if n_test < MIN_HOLDOUT_SAMPLES:
+        out["reason"] = (
+            f"Only {n_test} holdout rows (need >={MIN_HOLDOUT_SAMPLES}) — too few to "
+            "estimate accuracy from. Reliability falls back to walk-forward."
+        )
+        return out
+
+    X_tr = X_norm.loc[train_mask].values.astype("float32")
+    y_tr = _to_binary_labels(y_dir.loc[train_mask])
+    X_te = X_norm.loc[test_mask].values.astype("float32")
+    y_te = _to_binary_labels(y_dir.loc[test_mask])
+    if len(np.unique(y_tr)) < 2 or len(np.unique(y_te)) < 2:
+        out["reason"] = "Holdout or training split is single-class."
+        return out
+
+    try:
+        xgb_probs = _fit_predict_proba("xgb", xgb_cfg, X_tr, y_tr, X_te, y_te)
+        rf_probs = _fit_predict_proba("rf", rf_cfg, X_tr, y_tr, X_te, y_te)
+    except Exception as exc:
+        out["reason"] = f"Holdout fit failed: {exc}"
+        return out
+
+    blended = (
+        ensemble_weights.get("xgb", 0.65) * xgb_probs
+        + ensemble_weights.get("rf", 0.35) * rf_probs
+    )
+    accuracy = _directional_accuracy(y_te, blended)
+    baseline = _majority_class_baseline(y_dir.loc[test_mask])
+    out.update({
+        "accuracy": round(float(accuracy), 4),
+        "baseline_accuracy": round(float(baseline), 4),
+        "edge_over_baseline": round(float(accuracy - baseline), 4),
+        "ci95_halfwidth": round(
+            float(1.96 * np.sqrt(max(accuracy * (1 - accuracy), 1e-9) / n_test)), 4
+        ),
+        "reason": f"Fitted on {n_train} rows through {end_ts:%Y-%m-%d}, scored on {n_test} later rows.",
+    })
+    return out
+
+
 def train_intraday_model(
     ticker: str,
     interval: str = DEFAULT_INTERVAL,
@@ -894,6 +1023,9 @@ def train_intraday_model(
 
     if df is None:
         df = load_intraday_history(ticker, interval)
+    else:
+        from data.price_data import drop_incomplete_bars
+        df = drop_incomplete_bars(df, interval)
     if df is None or df.empty:
         result["error"] = f"No {interval} price data available for {ticker}."
         return result
@@ -904,11 +1036,32 @@ def train_intraday_model(
         )
         return result
 
+    # ── Carve the holdout out BEFORE any search sees the data ─────────────────
+    # Same design as the daily train_model: every search stage below maximizes
+    # over what it is scored on, so the walk-forward figure is an upper bound.
+    search_end = _holdout_split_point(df)
+    df_search = df.loc[:search_end] if search_end is not None else df
+
     try:
-        choice = select_intraday_label_scheme(df, ticker, interval)
+        choice = select_intraday_label_scheme(df_search, ticker, interval)
     except ValueError as exc:
-        result["error"] = str(exc)
-        return result
+        if search_end is None:
+            result["error"] = str(exc)
+            return result
+        # Withholding the tail left too few directional rows to train on. Train
+        # on everything and say so, as the daily model does under 300 bars,
+        # rather than refusing a model the full history can support.
+        logger.info(
+            "train_intraday_model: %s %s too little history to spare a holdout (%s) — "
+            "walk-forward only", ticker, interval, exc,
+        )
+        search_end = None
+        df_search = df
+        try:
+            choice = select_intraday_label_scheme(df, ticker, interval)
+        except ValueError as exc2:
+            result["error"] = str(exc2)
+            return result
 
     X, y_dir = choice["X"], choice["y"]
     horizon_bars = choice["horizon_bars"]
@@ -926,7 +1079,7 @@ def train_intraday_model(
 
     wf_multi = _run_walk_forward_multi(
         X, y_dir, {"xgb": ("xgb", xgb_cfg), "rf": ("rf", rf_cfg)},
-        n_splits=10, gap=horizon_bars, ensemble_weights={"xgb": 0.65, "rf": 0.35},
+        n_splits=_FULL_N_SPLITS, gap=horizon_bars, ensemble_weights={"xgb": 0.65, "rf": 0.35},
     )
     wf = wf_multi["ensemble"]
     if wf["n_folds"] == 0:
@@ -941,11 +1094,37 @@ def train_intraday_model(
     # the cost check was previously being fed a different model's number.
     wf = _score_ensemble_weights(wf_multi, ensemble_weights)
 
+    # ── Out-of-sample check on the withheld sessions ─────────────────────────
+    holdout: Dict[str, Any] = {"accuracy": None, "n": 0, "reason": "No holdout — insufficient history."}
+    if search_end is not None:
+        holdout = _evaluate_intraday_holdout(
+            df, ticker, interval, horizon_bars, choice["sigma_multiple"],
+            xgb_cfg, rf_cfg, ensemble_weights, search_end,
+        )
+        if holdout["accuracy"] is None:
+            logger.warning("train_intraday_model: %s %s holdout unusable — %s",
+                           ticker, interval, holdout["reason"])
+
+    # The honest accuracy drives both the reliability verdict and the cost
+    # check. Feeding the walk-forward figure to assess_tradeability let search
+    # selection bias turn a no-edge model into a "tradeable" one.
+    decision_accuracy = wf["mean_directional_accuracy"]
+    if holdout["accuracy"] is not None:
+        is_reliable, reliability_reason = _reliability_from_holdout(
+            holdout, wf["mean_directional_accuracy"],
+        )
+        wf = {**wf, "is_reliable": is_reliable, "reliability_reason": reliability_reason}
+        decision_accuracy = holdout["accuracy"]
+
     tradeability = assess_tradeability(
-        wf["mean_directional_accuracy"], choice["info"]["horizon_sigma"], round_trip_cost_pct,
+        decision_accuracy, choice["info"]["horizon_sigma"], round_trip_cost_pct,
     )
 
-    # Final fit on all directional data.
+    # Final fit on all directional data, holdout included: the holdout exists to
+    # produce an unbiased estimate, and once that is recorded there is no reason
+    # to ship a model fitted on 80% of the history.
+    if holdout.get("X_full") is not None and len(holdout["X_full"]) >= len(X):
+        X, y_dir = holdout["X_full"], holdout["y_full"]
     X_arr = X.values.astype("float32")
     y_binary = _to_binary_labels(y_dir)
     if _XGBOOST_AVAILABLE:
@@ -969,9 +1148,19 @@ def train_intraday_model(
         "accuracy_std": wf["std_directional_accuracy"],
         "mean_auc": wf["mean_auc"],
         "is_reliable": wf["is_reliable"],
+        "reliability_reason": wf["reliability_reason"],
         "trained_at": now_iso,
         "n_train": len(X),
         "tradeability": tradeability,
+        # Accuracy the cost check and reliability gate were judged on: the
+        # holdout figure when one was usable, else the walk-forward one.
+        "decision_accuracy": decision_accuracy,
+        "holdout_accuracy": holdout.get("accuracy"),
+        "holdout_n": holdout.get("n"),
+        "holdout_baseline_accuracy": holdout.get("baseline_accuracy"),
+        "holdout_edge_over_baseline": holdout.get("edge_over_baseline"),
+        "holdout_ci95_halfwidth": holdout.get("ci95_halfwidth"),
+        "holdout_note": holdout.get("reason"),
         "hyperparam_overrides": hp_overrides,
         "rf_hyperparam_overrides": rf_hp_overrides,
         "ensemble_weights": ensemble_weights,
@@ -1035,6 +1224,9 @@ def predict_intraday(
 
     if df is None:
         df = load_intraday_history(ticker, interval)
+    else:
+        from data.price_data import drop_incomplete_bars
+        df = drop_incomplete_bars(df, interval)
     if df is None or df.empty:
         return {"error": f"No {interval} price data available for {ticker}.",
                 "ticker": ticker, "interval": interval}
@@ -1086,19 +1278,31 @@ def predict_intraday(
     sigma_multiple = float(meta.get("sigma_multiple") or 0.75)
     norm_window = INTERVAL_SPECS[interval]["bars_per_session"] * 10
 
+    if len(df) < MIN_ROWS_REQUIRED:
+        return {
+            "error": (
+                f"build_intraday_features requires at least {MIN_ROWS_REQUIRED} bars; "
+                f"got {len(df)}"
+            ),
+            "ticker": ticker, "interval": interval,
+        }
+
+    # Inference needs only the label scheme's volatility figures (for the band
+    # and the cost check), not a training matrix, so build the labels alone
+    # rather than the full feature set a second time.
+    market_df = _to_market_tz(df)
     try:
-        X, _y, info = build_intraday_features(
-            df, ticker=ticker, horizon_bars=horizon_bars,
-            sigma_multiple=sigma_multiple, interval=interval,
+        _labels, info = build_intraday_labels(
+            market_df, horizon_bars, sigma_multiple,
+            INTERVAL_SPECS[interval]["bars_per_session"] * 5,
         )
     except ValueError as exc:
         return {"error": str(exc), "ticker": ticker, "interval": interval}
 
     # The most recent bar has no label (its forward window hasn't happened), so
-    # the inference row comes from the full feature frame rather than from X.
+    # the inference row comes from the full feature frame.
     # Same helper the training path normalizes with — that shared call is the
     # only thing keeping these z-scores comparable, so don't inline it again.
-    market_df = _to_market_tz(df)
     normed = _normalized_feature_frame(df, norm_window)
     if normed.empty:
         return {"error": "Not enough warm-up data to build an inference row.",
@@ -1136,7 +1340,10 @@ def predict_intraday(
     confidence = "high" if distance >= 0.20 else ("medium" if distance >= 0.10 else "low")
 
     accuracy = float(meta.get("directional_accuracy") or 0.0)
-    tradeability = assess_tradeability(accuracy, info["horizon_sigma"], round_trip_cost_pct)
+    # Same accuracy training judged the model on — the holdout figure when it
+    # had one. Older models without it fall back to the walk-forward number.
+    decision_accuracy = float(meta.get("decision_accuracy") or accuracy)
+    tradeability = assess_tradeability(decision_accuracy, info["horizon_sigma"], round_trip_cost_pct)
     bar_ts = market_df.index[-1]
 
     try:
@@ -1200,6 +1407,9 @@ def compare_intraday_models(
 
     if df is None:
         df = load_intraday_history(ticker, interval)
+    else:
+        from data.price_data import drop_incomplete_bars
+        df = drop_incomplete_bars(df, interval)
     if df is None or df.empty:
         out["error"] = f"No {interval} price data available for {ticker}."
         return out
@@ -1238,7 +1448,7 @@ def compare_intraday_models(
         "logreg": ("logreg", _logreg_config()),
         "gbc": ("gbc", _gbc_config()),
     }
-    wf_multi = _run_walk_forward_multi(X_norm, y_dir, model_specs, n_splits=10, gap=horizon_bars)
+    wf_multi = _run_walk_forward_multi(X_norm, y_dir, model_specs, n_splits=_FULL_N_SPLITS, gap=horizon_bars)
     out["models"] = wf_multi["per_model"]
 
     if wf_multi["n_folds"] == 0:
@@ -1334,16 +1544,7 @@ def get_intraday_prediction_history(
     if not path.exists():
         return pd.DataFrame(columns=_HISTORY_COLS)
 
-    records = []
-    with open(path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                records.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+    records = _read_jsonl(path)
     if not records:
         return pd.DataFrame(columns=_HISTORY_COLS)
 
@@ -1374,16 +1575,7 @@ def resolve_intraday_predictions(ticker: str, interval: str = DEFAULT_INTERVAL) 
     if not path.exists():
         return 0
 
-    records = []
-    with open(path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                records.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+    records = _read_jsonl(path)
 
     pending = [
         r for r in records
@@ -1396,9 +1588,12 @@ def resolve_intraday_predictions(ticker: str, interval: str = DEFAULT_INTERVAL) 
     if not pending:
         return 0
 
-    from data.price_data import get_price_history
+    from data.price_data import drop_incomplete_bars, get_price_history
     spec = INTERVAL_SPECS[interval]
     raw = get_price_history(ticker, period=spec["max_period"], interval=interval)
+    # Grading on the still-forming bar would save a mid-bar price as the
+    # outcome, permanently. Only finished bars may be graded against.
+    raw = drop_incomplete_bars(raw, interval)
     if raw is None or raw.empty:
         logger.warning("resolve_intraday_predictions: no %s data for %s", interval, ticker)
         return 0
@@ -1406,6 +1601,7 @@ def resolve_intraday_predictions(ticker: str, interval: str = DEFAULT_INTERVAL) 
     price_df = _to_market_tz(raw)
     sessions = _session_ids(price_df.index)
     resolved = 0
+    model_threshold_pct: Any = _UNSET
 
     for record in pending:
         try:
@@ -1451,7 +1647,11 @@ def resolve_intraday_predictions(ticker: str, interval: str = DEFAULT_INTERVAL) 
         # scoring it here would measure something training never claimed.
         threshold_pct = record.get("threshold_pct")
         if threshold_pct is None:
-            threshold_pct = (load_metadata(ticker, interval) or {}).get("threshold_pct")
+            # Legacy rows predate the per-record band. Read the model's file
+            # once for the whole loop, not once per row.
+            if model_threshold_pct is _UNSET:
+                model_threshold_pct = (load_metadata(ticker, interval) or {}).get("threshold_pct")
+            threshold_pct = model_threshold_pct
         if threshold_pct is not None and abs(actual_raw) <= float(threshold_pct):
             record["correct"] = None
             record["neutral_outcome"] = True
@@ -1484,16 +1684,7 @@ def resolve_intraday_predictions(ticker: str, interval: str = DEFAULT_INTERVAL) 
 
     applied = 0
     with _jsonl_lock(path):
-        current: List[Dict[str, Any]] = []
-        with open(path, "r") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    current.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue
+        current = _read_jsonl(path)
         for rec in current:
             update = updates.get(rec.get("predicted_at"))
             if update and rec.get("correct") is None and not rec.get("neutral_outcome"):

@@ -23,8 +23,10 @@ def get_price_history(
     ttl: int = 300,
 ) -> Optional[pd.DataFrame]:
     key = f"{ticker}_{period}_{interval}"
+    # Hand out copies. Callers that add columns (calculate_iv_rank did) were
+    # otherwise writing into the cached frame every other caller then read.
     if key in _cache and _is_fresh(_cache[key], ttl):
-        return _cache[key]["data"]
+        return _cache[key]["data"].copy()
 
     try:
         t = yf.Ticker(ticker)
@@ -35,10 +37,72 @@ def get_price_history(
         df.index = pd.to_datetime(df.index)
         _cache[key] = {"data": df, "ts": time.time()}
         logger.debug(f"Fetched {ticker} ({interval}, {period}): {len(df)} rows.")
-        return df
+        return df.copy()
     except Exception as e:
         logger.error(f"Error fetching price history for {ticker}: {e}")
         return None
+
+
+def _interval_duration(interval: str) -> Optional[pd.Timedelta]:
+    """Bar length for an intraday interval string ("5m", "1h", "90m"); None otherwise."""
+    if interval.endswith("m") and interval[:-1].isdigit():
+        return pd.Timedelta(minutes=int(interval[:-1]))
+    if interval.endswith("h") and interval[:-1].isdigit():
+        return pd.Timedelta(hours=int(interval[:-1]))
+    return None
+
+
+def drop_incomplete_bars(
+    df: Optional[pd.DataFrame],
+    interval: str = "1d",
+    now: Optional[pd.Timestamp] = None,
+) -> Optional[pd.DataFrame]:
+    """
+    Remove trailing bars that have not finished yet.
+
+    The provider includes the bar that is still forming: today's daily bar before
+    the close, or the current intraday bar. Its Close is a live price, and its
+    Volume and High/Low cover only part of the bar, so it is out of distribution
+    for a model trained on finished bars, and it is the wrong price to grade a
+    prediction against.
+
+    - Intraday ("5m", "15m", "1h", ...): a bar is complete once
+      `start + interval <= now`. A naive index is treated as market-local ET,
+      which is what the provider returns for intraday data.
+    - Daily ("1d"): the bar for date D is complete at D 16:00 ET plus
+      DAILY_BAR_SETTLE_MINUTES.
+    - Anything else (weekly, monthly) is returned unchanged.
+    """
+    from config.settings import DAILY_BAR_SETTLE_MINUTES, MARKET_CLOSE_HOUR_ET
+    from config.tz import MARKET_TZ, now_et
+
+    if df is None or df.empty:
+        return df
+
+    now_ts = pd.Timestamp(now) if now is not None else pd.Timestamp(now_et())
+    if now_ts.tz is None:
+        now_ts = now_ts.tz_localize(MARKET_TZ)
+    else:
+        now_ts = now_ts.tz_convert(MARKET_TZ)
+
+    idx = pd.DatetimeIndex(df.index)
+    idx_et = idx.tz_localize(MARKET_TZ) if idx.tz is None else idx.tz_convert(MARKET_TZ)
+
+    duration = _interval_duration(interval)
+    if duration is not None:
+        complete = (idx_et + duration) <= now_ts
+    elif interval == "1d":
+        final_at = (
+            idx_et.normalize()
+            + pd.Timedelta(hours=MARKET_CLOSE_HOUR_ET, minutes=DAILY_BAR_SETTLE_MINUTES)
+        )
+        complete = final_at <= now_ts
+    else:
+        return df
+
+    if complete.all():
+        return df
+    return df.loc[complete]
 
 
 def get_current_price(ticker: str) -> Optional[float]:

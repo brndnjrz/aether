@@ -250,7 +250,9 @@ def _daily_horizon(
         return _blank_horizon(DAILY_KEY, note="No model trained.")
 
     meta = _load_model_metadata(ticker)
-    history = get_prediction_history(ticker)
+    # resolve=False, like the intraday branch above: resolving fetches prices
+    # and rewrites the prediction log, which a read-only module must not do.
+    history = get_prediction_history(ticker, resolve=False)
     metrics = compute_daily_prediction_metrics(ticker, history=history)
 
     out = _blank_horizon(

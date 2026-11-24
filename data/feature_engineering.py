@@ -62,6 +62,83 @@ FEATURE_NAMES: List[str] = [
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
+def _core_feature_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    The 18 FEATURE_NAMES columns for every row of an indicators frame.
+
+    The single definition used by both build_features() (training) and
+    build_predict_row() (inference). These used to be two hand-copied
+    implementations, and they had already drifted: inference computed
+    hv_ratio with a +1e-9 denominator while training mapped a zero
+    denominator to NaN.
+    """
+    core = pd.DataFrame(index=df.index)
+
+    # ── Feature 1: rsi_norm ───────────────────────────────────────────────────
+    core["rsi_norm"] = df["RSI"] / 100.0
+
+    # ── Feature 2: rsi_5_norm — 5-period RSI (build inline) ──────────────────
+    delta5 = df["Close"].diff()
+    gain5 = delta5.clip(lower=0).rolling(5).mean()
+    loss5 = (-delta5.clip(upper=0)).rolling(5).mean()
+    rs5 = gain5 / loss5.replace(0, np.nan)
+    core["rsi_5_norm"] = (100 - (100 / (1 + rs5))) / 100.0
+
+    # ── Feature 3: macd_hist_sign ─────────────────────────────────────────────
+    core["macd_hist_sign"] = np.sign(df["MACD_hist"].fillna(0)).astype("float32")
+
+    # ── Feature 4: adx_norm ───────────────────────────────────────────────────
+    core["adx_norm"] = (df["ADX"] / 100.0).clip(0, 1)
+
+    # ── Feature 5: atr_pct — passthrough from calculate_indicators ───────────
+    core["atr_pct"] = df["ATR_pct"]
+
+    # ── Feature 6: bb_pct — clipped to handle extreme band breaches ──────────
+    core["bb_pct"] = df["BB_pct"].clip(-0.2, 1.2)
+
+    # ── Feature 7: vol_ratio — cap vol spikes ────────────────────────────────
+    core["vol_ratio"] = df["vol_ratio"].clip(0, 10)
+
+    # ── Features 8–9: price vs moving averages ────────────────────────────────
+    core["price_vs_sma20"] = (df["Close"] - df["SMA_20"]) / df["SMA_20"]
+    core["price_vs_sma50"] = (df["Close"] - df["SMA_50"]) / df["SMA_50"]
+
+    # ── Features 10–12: lagged returns — pure look-back, no leakage ──────────
+    core["ret_1d"] = df["Close"].pct_change(1)
+    core["ret_5d"] = df["Close"].pct_change(5)
+    core["ret_10d"] = df["Close"].pct_change(10)
+
+    # ── Feature 13: hv_ratio (short vol / medium vol) ─────────────────────────
+    hv_10_col = (
+        df["hv_10"]
+        if "hv_10" in df.columns
+        else df["Close"].pct_change().rolling(10).std() * np.sqrt(252) * 100
+    )
+    hv_21_col = (
+        df["hv_21"]
+        if "hv_21" in df.columns
+        else df["Close"].pct_change().rolling(21).std() * np.sqrt(252) * 100
+    )
+    core["hv_ratio"] = (hv_10_col / hv_21_col.replace(0, np.nan)).clip(0.2, 3.0)
+
+    # ── Feature 14: obv_slope — sign of 5-bar OBV change ─────────────────────
+    core["obv_slope"] = np.sign(df["OBV"].diff(5).fillna(0)).astype("float32")
+
+    # ── Feature 15: stoch_k_norm ──────────────────────────────────────────────
+    core["stoch_k_norm"] = (df["STOCH_K"] / 100.0).clip(0, 1)
+
+    # ── Feature 16: day_of_week ───────────────────────────────────────────────
+    core["day_of_week"] = df.index.dayofweek.astype("float32")
+
+    # ── Feature 17: above_200ma ───────────────────────────────────────────────
+    core["above_200ma"] = df["above_200ma"].astype("float32")
+
+    # ── Feature 18: hl_range_pct ──────────────────────────────────────────────
+    core["hl_range_pct"] = (df["High"] - df["Low"]) / df["Close"]
+
+    return core[FEATURE_NAMES]
+
+
 def build_features(
     df: pd.DataFrame,
     ticker: str = "",
@@ -124,67 +201,12 @@ def build_features(
     target[(fwd_ret <= neutral_threshold) & (fwd_ret >= -neutral_threshold)] = 0
     # Rows where fwd_ret is NaN (last forward_bars rows) remain NaN and are dropped later
 
-    # ── Feature 1: rsi_norm ───────────────────────────────────────────────────
-    out["rsi_norm"] = out["RSI"] / 100.0
-
-    # ── Feature 2: rsi_5_norm — 5-period RSI (build inline) ──────────────────
-    delta5 = out["Close"].diff()
-    gain5 = delta5.clip(lower=0).rolling(5).mean()
-    loss5 = (-delta5.clip(upper=0)).rolling(5).mean()
-    rs5 = gain5 / loss5.replace(0, np.nan)
-    out["rsi_5_norm"] = (100 - (100 / (1 + rs5))) / 100.0
-
-    # ── Feature 3: macd_hist_sign ─────────────────────────────────────────────
-    out["macd_hist_sign"] = np.sign(out["MACD_hist"].fillna(0)).astype("float32")
-
-    # ── Feature 4: adx_norm ───────────────────────────────────────────────────
-    out["adx_norm"] = (out["ADX"] / 100.0).clip(0, 1)
-
-    # ── Feature 5: atr_pct — passthrough from calculate_indicators ───────────
-    out["atr_pct"] = out["ATR_pct"]
-
-    # ── Feature 6: bb_pct — clipped to handle extreme band breaches ──────────
-    out["bb_pct"] = out["BB_pct"].clip(-0.2, 1.2)
-
-    # ── Feature 7: vol_ratio — cap vol spikes ────────────────────────────────
-    out["vol_ratio"] = out["vol_ratio"].clip(0, 10)
-
-    # ── Features 8–9: price vs moving averages ────────────────────────────────
-    out["price_vs_sma20"] = (out["Close"] - out["SMA_20"]) / out["SMA_20"]
-    out["price_vs_sma50"] = (out["Close"] - out["SMA_50"]) / out["SMA_50"]
-
-    # ── Features 10–12: lagged returns — pure look-back, no leakage ──────────
-    out["ret_1d"] = out["Close"].pct_change(1)
-    out["ret_5d"] = out["Close"].pct_change(5)
-    out["ret_10d"] = out["Close"].pct_change(10)
-
-    # ── Feature 13: hv_ratio (short vol / medium vol) ─────────────────────────
-    hv_10_col = (
-        out["hv_10"]
-        if "hv_10" in out.columns
-        else out["Close"].pct_change().rolling(10).std() * np.sqrt(252) * 100
-    )
-    hv_21_col = (
-        out["hv_21"]
-        if "hv_21" in out.columns
-        else out["Close"].pct_change().rolling(21).std() * np.sqrt(252) * 100
-    )
-    out["hv_ratio"] = (hv_10_col / hv_21_col.replace(0, np.nan)).clip(0.2, 3.0)
-
-    # ── Feature 14: obv_slope — sign of 5-bar OBV change ─────────────────────
-    out["obv_slope"] = np.sign(out["OBV"].diff(5).fillna(0)).astype("float32")
-
-    # ── Feature 15: stoch_k_norm ──────────────────────────────────────────────
-    out["stoch_k_norm"] = (out["STOCH_K"] / 100.0).clip(0, 1)
-
-    # ── Feature 16: day_of_week ───────────────────────────────────────────────
-    out["day_of_week"] = out.index.dayofweek.astype("float32")
-
-    # ── Feature 17: above_200ma ───────────────────────────────────────────────
-    out["above_200ma"] = out["above_200ma"].astype("float32")
-
-    # ── Feature 18: hl_range_pct ──────────────────────────────────────────────
-    out["hl_range_pct"] = (out["High"] - out["Low"]) / out["Close"]
+    # ── The 18 core features ─────────────────────────────────────────────────
+    # One shared implementation with build_predict_row(), so training and
+    # inference can never compute a feature two different ways.
+    core = _core_feature_frame(out)
+    for col in FEATURE_NAMES:
+        out[col] = core[col]
 
     # ── Additional lag return features (supplement the 18 core) ──────────────
     # These go AFTER FEATURE_NAMES so the 18-column model is not disturbed.
@@ -314,48 +336,8 @@ def build_predict_row(df: pd.DataFrame) -> Optional[pd.DataFrame]:
         return None
 
     try:
-        out = df.copy()
-
-        # 5-period RSI inline
-        delta5 = out["Close"].diff()
-        gain5 = delta5.clip(lower=0).rolling(5).mean()
-        loss5 = (-delta5.clip(upper=0)).rolling(5).mean()
-        rs5 = gain5 / loss5.replace(0, np.nan)
-        rsi_5 = (100 - (100 / (1 + rs5))) / 100.0
-
-        hv_10_col = (
-            out["hv_10"]
-            if "hv_10" in out.columns
-            else out["Close"].pct_change().rolling(10).std() * np.sqrt(252) * 100
-        )
-        hv_21_col = (
-            out["hv_21"]
-            if "hv_21" in out.columns
-            else out["Close"].pct_change().rolling(21).std() * np.sqrt(252) * 100
-        )
-
-        row = {
-            "rsi_norm":       out["RSI"].iloc[-1] / 100.0,
-            "rsi_5_norm":     rsi_5.iloc[-1],
-            "macd_hist_sign": float(np.sign(out["MACD_hist"].fillna(0).iloc[-1])),
-            "adx_norm":       float(np.clip(out["ADX"].iloc[-1] / 100.0, 0, 1)),
-            "atr_pct":        out["ATR_pct"].iloc[-1],
-            "bb_pct":         float(np.clip(out["BB_pct"].iloc[-1], -0.2, 1.2)),
-            "vol_ratio":      float(np.clip(out["vol_ratio"].iloc[-1], 0, 10)),
-            "price_vs_sma20": (out["Close"].iloc[-1] - out["SMA_20"].iloc[-1]) / out["SMA_20"].iloc[-1],
-            "price_vs_sma50": (out["Close"].iloc[-1] - out["SMA_50"].iloc[-1]) / out["SMA_50"].iloc[-1],
-            "ret_1d":         out["Close"].pct_change(1).iloc[-1],
-            "ret_5d":         out["Close"].pct_change(5).iloc[-1],
-            "ret_10d":        out["Close"].pct_change(10).iloc[-1],
-            "hv_ratio":       float(np.clip(hv_10_col.iloc[-1] / (hv_21_col.iloc[-1] + 1e-9), 0.2, 3.0)),
-            "obv_slope":      float(np.sign(out["OBV"].diff(5).fillna(0).iloc[-1])),
-            "stoch_k_norm":   float(np.clip(out["STOCH_K"].iloc[-1] / 100.0, 0, 1)),
-            "day_of_week":    float(out.index[-1].dayofweek),
-            "above_200ma":    float(out["above_200ma"].iloc[-1]),
-            "hl_range_pct":   (out["High"].iloc[-1] - out["Low"].iloc[-1]) / out["Close"].iloc[-1],
-        }
-
-        result = pd.DataFrame([row], columns=FEATURE_NAMES, dtype="float32")
+        core = _core_feature_frame(df)
+        result = core.iloc[[-1]].astype("float32").reset_index(drop=True)
 
         if result.isnull().any().any():
             logger.warning("build_predict_row: NaN in feature row — insufficient warm-up data")

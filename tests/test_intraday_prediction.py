@@ -512,7 +512,9 @@ def test_two_intervals_coexist_without_overwriting(isolated_intraday_storage):
     from analysis.indicators import calculate_indicators
 
     df15 = calculate_indicators(make_intraday_history(n_sessions=40, bars_per_session=26, interval_minutes=15))
-    df30 = calculate_indicators(make_intraday_history(n_sessions=40, bars_per_session=13, interval_minutes=30))
+    # 60 sessions, about what the provider's 60-day cap returns for 30m. 40
+    # sessions of 13 bars leaves fewer directional rows than training needs.
+    df30 = calculate_indicators(make_intraday_history(n_sessions=60, bars_per_session=13, interval_minutes=30))
 
     r15 = train_intraday_model("TEST", "15m", df=df15)
     r30 = train_intraday_model("TEST", "30m", df=df30)

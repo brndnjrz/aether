@@ -34,7 +34,7 @@ Predictions are appended to:
 
 Walk-forward validation
 -----------------------
-TimeSeriesSplit(n_splits=10, gap=horizon_days)  — anchored expanding window.
+TimeSeriesSplit(n_splits=_FULL_N_SPLITS, gap=horizon_days)  — anchored expanding window.
 The gap always equals the label horizon so the forward-return target never
 bleeds into training features.
 
@@ -94,18 +94,21 @@ replaced by a second RandomForestClassifier with a warning.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import shutil
 import warnings
 import fcntl
+from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from config.tz import now_et_iso
+from config.tz import MARKET_TZ, now_et_iso
+from data.price_data import drop_incomplete_bars
 from config.settings import (
     HOLDOUT_FRACTION,
     MIN_EDGE_OVER_BASELINE,
@@ -289,16 +292,7 @@ def get_version_history(ticker: str) -> pd.DataFrame:
     if not path.exists():
         return pd.DataFrame(columns=_VERSION_HISTORY_COLUMNS)
 
-    records = []
-    with open(path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                records.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+    records = _read_jsonl(path)
     if not records:
         return pd.DataFrame(columns=_VERSION_HISTORY_COLUMNS)
 
@@ -473,8 +467,13 @@ RF_HYPERPARAM_SEARCH_GRID: List[Dict[str, Any]] = [
 ]
 
 # Reduced fold count used only during the search phase — cheaper than the
-# full n_splits=10 walk-forward used for final reporting.
+# full walk-forward used for final reporting.
 _SEARCH_N_SPLITS: int = 4
+
+# Fold count for the full walk-forward that reports accuracy (train_model,
+# evaluate_model, compare_models). A named constant rather than a literal
+# repeated in each, so the three can never quietly disagree.
+_FULL_N_SPLITS: int = 10
 
 # A search candidate must clear this bar to be eligible to win at all;
 # otherwise the grid falls back to the first (default) entry.
@@ -616,7 +615,62 @@ def _average_uniqueness(
     return weights
 
 
+# Memo of fold fits. The search stages refit identical (model, config, fold)
+# combinations many times: select_hyperparams refits the fixed RF in every one
+# of its XGB candidates, select_rf_hyperparams refits the fixed XGB in every RF
+# candidate, and each grid's {} baseline repeats the previous stage's winner.
+# That was ~50 of ~130 fits per train_model. Every model is seeded
+# (random_state=42), so a fit is a pure function of its inputs and reusing the
+# result changes nothing but the run time. Keyed on the input bytes, so any
+# change to the data or the config is a miss.
+_UNSET = object()
+
+_FIT_CACHE: "OrderedDict[str, np.ndarray]" = OrderedDict()
+_FIT_CACHE_MAX = 512
+
+
+def _fit_cache_key(
+    kind: str, config: Dict[str, Any], arrays: Tuple[Optional[np.ndarray], ...],
+) -> str:
+    h = hashlib.blake2b(digest_size=20)
+    h.update(kind.encode())
+    h.update(json.dumps(config, sort_keys=True, default=str).encode())
+    for arr in arrays:
+        if arr is None:
+            h.update(b"none")
+            continue
+        a = np.ascontiguousarray(arr)
+        h.update(str(a.dtype).encode())
+        h.update(str(a.shape).encode())
+        h.update(a.tobytes())
+    return h.hexdigest()
+
+
 def _fit_predict_proba(
+    kind: str,
+    config: Dict[str, Any],
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+    sample_weight: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Memoized wrapper around _fit_predict_proba_uncached. See _FIT_CACHE."""
+    key = _fit_cache_key(kind, config, (X_train, y_train, X_val, y_val, sample_weight))
+    cached = _FIT_CACHE.get(key)
+    if cached is not None:
+        _FIT_CACHE.move_to_end(key)
+        return cached.copy()
+    probs = _fit_predict_proba_uncached(
+        kind, config, X_train, y_train, X_val, y_val, sample_weight,
+    )
+    _FIT_CACHE[key] = np.asarray(probs).copy()
+    if len(_FIT_CACHE) > _FIT_CACHE_MAX:
+        _FIT_CACHE.popitem(last=False)
+    return probs
+
+
+def _fit_predict_proba_uncached(
     kind: str,
     config: Dict[str, Any],
     X_train: np.ndarray,
@@ -1193,7 +1247,14 @@ def _evaluate_on_holdout(
 
     # Features are built over the whole frame so rolling windows keep their
     # warm-up; the split is applied afterwards, by timestamp.
-    gap_end = search_end + pd.Timedelta(days=horizon_days)
+    #
+    # The purge is counted in trading BARS, matching how labels are built
+    # (Close.shift(-horizon_days)). It used to be search_end + N calendar days,
+    # which is only ~N*5/7 bars, so the first holdout rows overlapped label
+    # windows the model had been fitted on and holdout accuracy read high.
+    end_pos = int(df.index.searchsorted(search_end, side="right")) - 1
+    gap_pos = min(end_pos + horizon_days, len(df.index) - 1)
+    gap_end = df.index[gap_pos]
     train_mask = X_dir.index <= search_end
     test_mask = X_dir.index > gap_end
 
@@ -1321,6 +1382,56 @@ def _build_meta_model(
     return out
 
 
+def _reliability_from_holdout(
+    holdout: Dict[str, Any], wf_mean_accuracy: float,
+) -> Tuple[bool, str]:
+    """
+    The reliability gate, applied to a usable holdout result.
+
+    One definition shared by train_model() and evaluate_model(). They used to
+    disagree: evaluate_model reported the raw walk-forward flag, so Model
+    Details could call a model reliable that training had rejected.
+
+    `holdout` needs accuracy, n, edge_over_baseline, baseline_accuracy and
+    ci95_halfwidth. Returns (is_reliable, reason).
+    """
+    edge = holdout["edge_over_baseline"]
+    wf = {"mean_directional_accuracy": wf_mean_accuracy}
+    required_edge = max(MIN_EDGE_OVER_BASELINE, holdout["ci95_halfwidth"] or 0.0)
+    is_reliable = bool(
+        holdout["accuracy"] >= 0.52
+        and edge is not None
+        and edge >= required_edge
+    )
+    if is_reliable:
+        reliability_reason = (
+            f"Holdout accuracy {holdout['accuracy']:.1%} on {holdout['n']} unseen rows "
+            f"(+/-{holdout['ci95_halfwidth']:.1%}), {edge:+.1%} vs the "
+            f"{holdout['baseline_accuracy']:.1%} always-one-way baseline — "
+            "an edge larger than the holdout's own error bar."
+        )
+    elif holdout["accuracy"] < 0.52:
+        reliability_reason = (
+            f"Holdout accuracy {holdout['accuracy']:.1%} on {holdout['n']} unseen rows "
+            f"is below the 52% floor, despite {wf['mean_directional_accuracy']:.1%} "
+            "in-search. Treat the in-search figure as selection, not signal."
+        )
+    elif edge is not None and edge < MIN_EDGE_OVER_BASELINE:
+        reliability_reason = (
+            f"Holdout accuracy {holdout['accuracy']:.1%} does not beat the "
+            f"{holdout['baseline_accuracy']:.1%} always-one-way baseline by "
+            f"{MIN_EDGE_OVER_BASELINE:.0%} ({edge:+.1%}). Not better than a constant guess."
+        )
+    else:
+        reliability_reason = (
+            f"Holdout edge {edge:+.1%} over the {holdout['baseline_accuracy']:.1%} "
+            f"baseline is inside the sampling noise of {holdout['n']} rows "
+            f"(+/-{holdout['ci95_halfwidth']:.1%}). Indistinguishable from luck — "
+            "needs more history, not a retrain."
+        )
+    return is_reliable, reliability_reason
+
+
 def train_model(
     ticker: str,
     df: Optional[pd.DataFrame] = None,
@@ -1420,6 +1531,10 @@ def train_model(
             result["error"] = f"Data fetch failed: {exc}"
             return result
 
+    # Only finished bars: today's bar is still forming until after the close,
+    # and the model was never trained on a partial bar. See drop_incomplete_bars.
+    df = drop_incomplete_bars(df, "1d")
+
     logger.info("train_model: starting for %s (%d bars)", ticker, len(df) if df is not None else 0)
 
     # ── Carve the holdout out BEFORE any search sees the data ─────────────────
@@ -1508,7 +1623,7 @@ def train_model(
     logger.info("train_model: running full walk-forward validation for %s", ticker)
     wf_multi = _run_walk_forward_multi(
         X_dir_18, y_dir, {"xgb": ("xgb", xgb_cfg), "rf": ("rf", rf_cfg)},
-        n_splits=10, gap=horizon_days, ensemble_weights={"xgb": 0.65, "rf": 0.35},
+        n_splits=_FULL_N_SPLITS, gap=horizon_days, ensemble_weights={"xgb": 0.65, "rf": 0.35},
     )
     wf = wf_multi["ensemble"]
     ensemble_weights = _softmax_ensemble_weights({
@@ -1577,7 +1692,6 @@ def train_model(
 
     # Prefer the honest estimate for the gate when it is usable.
     if holdout["accuracy"] is not None:
-        edge = holdout["edge_over_baseline"]
         # The edge must clear both a floor and the sampling noise of the holdout
         # itself. A fixed 2-point bar is meaningless at n=75, where the 95%
         # interval on the accuracy is around +/-11 points — a model with no edge
@@ -1590,38 +1704,9 @@ def train_model(
         # the difference. Baseline is estimated from the same rows, so the two are
         # correlated and this is a heuristic rather than an exact test — but it is
         # scaled to the sample, which the fixed threshold was not.
-        required_edge = max(MIN_EDGE_OVER_BASELINE, holdout["ci95_halfwidth"] or 0.0)
-        is_reliable = bool(
-            holdout["accuracy"] >= 0.52
-            and edge is not None
-            and edge >= required_edge
+        is_reliable, reliability_reason = _reliability_from_holdout(
+            holdout, wf["mean_directional_accuracy"],
         )
-        if is_reliable:
-            reliability_reason = (
-                f"Holdout accuracy {holdout['accuracy']:.1%} on {holdout['n']} unseen rows "
-                f"(+/-{holdout['ci95_halfwidth']:.1%}), {edge:+.1%} vs the "
-                f"{holdout['baseline_accuracy']:.1%} always-one-way baseline — "
-                "an edge larger than the holdout's own error bar."
-            )
-        elif holdout["accuracy"] < 0.52:
-            reliability_reason = (
-                f"Holdout accuracy {holdout['accuracy']:.1%} on {holdout['n']} unseen rows "
-                f"is below the 52% floor, despite {wf['mean_directional_accuracy']:.1%} "
-                "in-search. Treat the in-search figure as selection, not signal."
-            )
-        elif edge is not None and edge < MIN_EDGE_OVER_BASELINE:
-            reliability_reason = (
-                f"Holdout accuracy {holdout['accuracy']:.1%} does not beat the "
-                f"{holdout['baseline_accuracy']:.1%} always-one-way baseline by "
-                f"{MIN_EDGE_OVER_BASELINE:.0%} ({edge:+.1%}). Not better than a constant guess."
-            )
-        else:
-            reliability_reason = (
-                f"Holdout edge {edge:+.1%} over the {holdout['baseline_accuracy']:.1%} "
-                f"baseline is inside the sampling noise of {holdout['n']} rows "
-                f"(+/-{holdout['ci95_halfwidth']:.1%}). Indistinguishable from luck — "
-                "needs more history, not a retrain."
-            )
         wf = {**wf, "is_reliable": is_reliable, "reliability_reason": reliability_reason}
 
     logger.info(
@@ -1697,6 +1782,7 @@ def train_model(
             "accuracy_std": wf["std_directional_accuracy"],
             "mean_auc": wf["mean_auc"],
             "is_reliable": wf["is_reliable"],
+            "reliability_reason": wf["reliability_reason"],
             "trained_at": now_iso,
             "horizon_days": horizon_days,
             "neutral_threshold": neutral_threshold,
@@ -1910,6 +1996,10 @@ def predict(
             result["error"] = f"Data fetch failed: {exc}"
             return result
 
+    # Only finished bars: today's bar is still forming until after the close,
+    # and the model was never trained on a partial bar. See drop_incomplete_bars.
+    df = drop_incomplete_bars(df, "1d")
+
     sanity_error = _price_sanity_error(df, ticker)
     if sanity_error:
         logger.error(f"predict: {ticker} failed price sanity check: {sanity_error}")
@@ -2119,6 +2209,10 @@ def predict(
         "confidence": confidence,
         "top_features": top_features,
         "price_at_prediction": float(df["Close"].iloc[-1]),
+        # The finished bar the features and entry price come from. Grading
+        # counts horizon_days bars forward from here, exactly as the label does.
+        "bar_date": pd.Timestamp(df.index[-1]).strftime("%Y-%m-%d"),
+        "predicted_at": now_et_iso(),
         "indicator_snapshot": indicator_snapshot,
         "meta_take": meta_verdict_out["take"],
         "meta_probability": meta_verdict_out["meta_probability"],
@@ -2139,6 +2233,28 @@ def predict(
     )
 
     return result
+
+
+def _read_jsonl(path: Path) -> List[Dict[str, Any]]:
+    """
+    Every parseable record in a JSONL prediction log, in file order.
+
+    Blank and malformed lines are skipped rather than failing the whole read: a
+    crash mid-append can leave one partial line, and losing the entire history
+    to it would be far worse than losing that one row. The one reader for every
+    daily and intraday log, so the tolerance rules cannot drift between copies.
+    """
+    records: List[Dict[str, Any]] = []
+    with open(path, "r") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return records
 
 
 def _rewrite_jsonl_atomic(path: Path, records: List[Dict[str, Any]]) -> None:
@@ -2239,16 +2355,7 @@ def get_prediction_history(ticker: str, resolve: bool = True) -> pd.DataFrame:
     if not path.exists():
         return pd.DataFrame(columns=empty_cols)
 
-    records = []
-    with open(path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                records.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+    records = _read_jsonl(path)
 
     if not records:
         return pd.DataFrame(columns=empty_cols)
@@ -2306,6 +2413,7 @@ def save_prediction(ticker: str, prediction: Dict[str, Any]) -> None:
             # the same population directional_accuracy was measured on.
             "neutral_threshold": prediction.get("neutral_threshold"),
             "price_at_prediction": prediction.get("price_at_prediction"),
+            "bar_date": prediction.get("bar_date"),
             "indicator_snapshot": prediction.get("indicator_snapshot"),
             "actual_outcome": None,
             "correct": None,
@@ -2341,16 +2449,7 @@ def resolve_predictions(ticker: str) -> int:
     if not path.exists():
         return 0
 
-    records = []
-    with open(path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                records.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+    records = _read_jsonl(path)
 
     pending = [
         r for r in records
@@ -2368,21 +2467,37 @@ def resolve_predictions(ticker: str) -> int:
     except Exception as exc:
         logger.warning("resolve_predictions: price fetch failed for %s: %s", ticker, exc)
         return 0
+    # Never grade against today's still-forming bar: its Close is a live price,
+    # and a grade written from it is saved and never revisited.
+    price_df = drop_incomplete_bars(price_df, "1d")
     if price_df is None or price_df.empty:
         logger.warning(f"resolve_predictions: no price data returned for {ticker} — cannot resolve pending predictions")
         return 0
 
     closes = price_df["Close"]
     dates = price_df.index
+    # Daily bars are labelled by session date. Compare on market-local wall
+    # time so a bar's date never shifts across midnight UTC.
     if dates.tz is not None:
-        dates = dates.tz_localize(None)
+        dates = dates.tz_convert(MARKET_TZ).tz_localize(None)
 
     resolved_count = 0
+    model_threshold: Any = _UNSET
     for record in pending:
         try:
-            predicted_at = pd.Timestamp(record["predicted_at"])
-            if predicted_at.tz is not None:
-                predicted_at = predicted_at.tz_localize(None)
+            if record.get("bar_date"):
+                # Current records: the prediction was made from the finished bar
+                # on bar_date, so the label's first forward bar is the next one.
+                # End of that day, so the bar itself is excluded below.
+                predicted_at = pd.Timestamp(record["bar_date"]) + pd.Timedelta(hours=23, minutes=59)
+            else:
+                # Legacy records: anchor on the wall-clock time. Naive stamps
+                # were written with datetime.utcnow(), so they are UTC and must
+                # be converted to ET, not just stripped.
+                predicted_at = pd.Timestamp(record["predicted_at"])
+                if predicted_at.tz is None:
+                    predicted_at = predicted_at.tz_localize("UTC")
+                predicted_at = predicted_at.tz_convert(MARKET_TZ).tz_localize(None)
         except Exception:
             continue
         horizon = record.get("horizon_days") or 5
@@ -2415,7 +2530,11 @@ def resolve_predictions(ticker: str) -> int:
         # drop_trigger reads as degradation.
         neutral_threshold = record.get("neutral_threshold")
         if neutral_threshold is None:
-            neutral_threshold = _load_model_metadata(ticker).get("neutral_threshold")
+            # Legacy rows predate the per-record band. Read the model's file
+            # once for the whole loop, not once per row.
+            if model_threshold is _UNSET:
+                model_threshold = _load_model_metadata(ticker).get("neutral_threshold")
+            neutral_threshold = model_threshold
         if neutral_threshold is not None and abs(actual_raw) <= float(neutral_threshold) * 100:
             record["correct"] = None
             record["neutral_outcome"] = True
@@ -2448,16 +2567,7 @@ def resolve_predictions(ticker: str) -> int:
 
     applied = 0
     with _jsonl_lock(path):
-        current: List[Dict[str, Any]] = []
-        with open(path, "r") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    current.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue
+        current = _read_jsonl(path)
         for rec in current:
             update = updates.get(rec.get("predicted_at"))
             if update and rec.get("correct") is None and not rec.get("neutral_outcome"):
@@ -2548,6 +2658,10 @@ def evaluate_model(ticker: str, df: Optional[pd.DataFrame] = None) -> Dict[str, 
             out["error"] = f"Data fetch failed: {exc}"
             return out
 
+    # Only finished bars: today's bar is still forming until after the close,
+    # and the model was never trained on a partial bar. See drop_incomplete_bars.
+    df = drop_incomplete_bars(df, "1d")
+
     # Reuse the horizon/threshold/hyperparameters the model was actually
     # trained with, so this recomputation matches what's deployed rather
     # than silently re-scoring against a different label definition.
@@ -2591,12 +2705,29 @@ def evaluate_model(ticker: str, df: Optional[pd.DataFrame] = None) -> Dict[str, 
     X_dir_18 = X_dir[FEATURE_NAMES]
     wf = _run_walk_forward_multi(
         X_dir_18, y_dir, {"xgb": ("xgb", xgb_cfg), "rf": ("rf", rf_cfg)},
-        n_splits=10, gap=horizon_days, ensemble_weights=ensemble_weights,
+        n_splits=_FULL_N_SPLITS, gap=horizon_days, ensemble_weights=ensemble_weights,
     )["ensemble"]
     out["directional_accuracy"] = wf["mean_directional_accuracy"]
     out["accuracy_std"] = wf["std_directional_accuracy"]
     out["is_reliable"] = wf["is_reliable"]
     out["reliability_reason"] = wf["reliability_reason"]
+    # The deployed model's reliability is decided by training's holdout gate,
+    # not by this re-run walk-forward (which carries the search's selection
+    # bias). Report the same verdict training reached.
+    if metadata.get("holdout_accuracy") is not None:
+        is_rel, reason = _reliability_from_holdout(
+            {
+                "accuracy": metadata["holdout_accuracy"],
+                "n": metadata.get("holdout_n") or 0,
+                "edge_over_baseline": metadata.get("holdout_edge_over_baseline"),
+                "baseline_accuracy": metadata.get("holdout_baseline_accuracy"),
+                "ci95_halfwidth": metadata.get("holdout_ci95_halfwidth"),
+            },
+            float(metadata.get("directional_accuracy") or wf["mean_directional_accuracy"]),
+        )
+        out["is_reliable"] = is_rel
+        out["reliability_reason"] = reason
+        out["holdout_accuracy"] = metadata["holdout_accuracy"]
     out["mean_auc"] = wf["mean_auc"]
     out["n_validation_samples"] = wf["n_validation_samples"]
     out["n_training_samples"] = len(X_dir)
@@ -2682,6 +2813,10 @@ def compare_models(ticker: str, df: Optional[pd.DataFrame] = None) -> Dict[str, 
             out["error"] = f"Data fetch failed: {exc}"
             return out
 
+    # Only finished bars: today's bar is still forming until after the close,
+    # and the model was never trained on a partial bar. See drop_incomplete_bars.
+    df = drop_incomplete_bars(df, "1d")
+
     metadata = _load_model_metadata(ticker)
     horizon_days = metadata["horizon_days"]
     neutral_threshold = metadata["neutral_threshold"]
@@ -2714,7 +2849,7 @@ def compare_models(ticker: str, df: Optional[pd.DataFrame] = None) -> Dict[str, 
         "logreg": ("logreg", _logreg_config()),
         "gbc": ("gbc", _gbc_config()),
     }
-    wf_multi = _run_walk_forward_multi(X_dir_18, y_dir, model_specs, n_splits=10, gap=horizon_days)
+    wf_multi = _run_walk_forward_multi(X_dir_18, y_dir, model_specs, n_splits=_FULL_N_SPLITS, gap=horizon_days)
     out["models"] = wf_multi["per_model"]
 
     if wf_multi["n_folds"] == 0:

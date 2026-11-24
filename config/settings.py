@@ -31,6 +31,21 @@ FUNDAMENTALS_CACHE_TTL = 3600   # 1 hour
 OPTIONS_CACHE_TTL = 600     # 10 minutes
 NEWS_CACHE_TTL = 900        # 15 minutes
 
+# Bar completeness. A daily bar is treated as final this many minutes after the
+# 4 PM ET close, so the closing auction print has landed. Until then the
+# provider's "today" bar is still forming and must not be used as a model input
+# or as a grading price. Early-close days just wait until the normal time.
+MARKET_CLOSE_HOUR_ET = 16
+DAILY_BAR_SETTLE_MINUTES = 15
+
+# Day Trading signal cards (analysis/daytrading_signals.py)
+DT_VWAP_EXTENDED_PCT = 2.0     # |price - VWAP| above this % reads as extended
+DT_VWAP_AT_PCT = 0.5           # within this % reads as "at VWAP"
+DT_VOL_STRONG_RATIO = 2.0      # volume vs average: strong participation
+DT_VOL_ABOVE_AVG_RATIO = 1.5   # above-average participation
+DT_VOL_LOW_RATIO = 0.5         # thin volume
+DT_DEFAULT_STOP_PCT = 0.02     # risk calculator's starting stop, below entry
+
 # News sentiment
 NEWS_MAX_ARTICLES = 8
 

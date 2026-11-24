@@ -485,7 +485,13 @@ def compare_horizons(
                 rows.append(_blank(interval))
                 continue
             meta = load_metadata(ticker, interval)
-            metrics = compute_intraday_prediction_metrics(ticker, interval)
+            # resolve=False: the scoreboard renders inside Model Lab, which is
+            # read-only. Resolving would fetch prices and rewrite the log.
+            from analysis.intraday_prediction import get_intraday_prediction_history
+            metrics = compute_intraday_prediction_metrics(
+                ticker, interval,
+                history=get_intraday_prediction_history(ticker, interval, resolve=False),
+            )
             stored = meta.get("tradeability") or {}
             row = {
                 "horizon": interval,
@@ -520,7 +526,10 @@ def compare_horizons(
                 rows.append(_blank(DAILY_HORIZON_KEY))
             else:
                 meta = _load_model_metadata(ticker)
-                metrics = compute_daily_prediction_metrics(ticker)
+                from analysis.ml_prediction import get_prediction_history
+                metrics = compute_daily_prediction_metrics(
+                    ticker, history=get_prediction_history(ticker, resolve=False),
+                )
                 horizon_days = meta.get("horizon_days") or 5
                 row = {
                     "horizon": DAILY_HORIZON_KEY,
