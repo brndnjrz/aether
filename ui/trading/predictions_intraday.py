@@ -40,6 +40,8 @@ def _render_all_intervals_summary(results: dict, mode: str):
             rows.append({
                 "Interval": interval, "Status": f"{'🟢' if result['direction'] == 'bullish' else '🔴' if result['direction'] == 'bearish' else '⚪'} {result['direction'].upper()}",
                 "Detail": f"prob {result['probability'] * 100:.0f}% · confidence {result['confidence']} · acc {result['model_accuracy'] * 100:.1f}%",
+                # Repeats from an already-logged bar are shown but not saved.
+                "Logged": "no, bar already logged" if result.get("duplicate_of") else "yes",
             })
     st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
 
@@ -218,6 +220,8 @@ def _render_intraday_predictions():
             st.error(result["error"])
             return
 
+        if result.get("duplicate_of"):
+            st.info(result.get("log_note", "Not logged: this bar already has a prediction."), icon="ℹ️")
         direction = result["direction"]
         icon = {"bullish": "🟢", "bearish": "🔴"}.get(direction, "⚪")
         p1, p2, p3, p4 = st.columns(4)

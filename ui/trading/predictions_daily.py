@@ -90,6 +90,9 @@ def _price_path_cache_key(ticker: str) -> str:
 
 
 def _render_prediction_card(result: dict):
+    # A repeat prediction from an already-logged bar is shown but not saved.
+    if result.get("duplicate_of"):
+        st.info(result.get("log_note", "Not logged: this bar already has a prediction."), icon="ℹ️")
     direction = result.get("direction", "neutral").upper()
     bull_prob = result.get("probability", 0.50)
     confidence = result.get("confidence", "low").upper()

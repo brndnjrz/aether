@@ -91,6 +91,7 @@ def _render_horizon_cockpit():
         from analysis.intraday_prediction import INTERVAL_SPECS, predict_intraday
 
         progress = st.progress(0.0)
+        repeats = []
         for i, iv in enumerate(INTERVAL_SPECS):
             with st.spinner(f"Predicting {iv} direction for {ticker}…"):
                 result = predict_intraday(ticker, iv)
@@ -98,8 +99,15 @@ def _render_horizon_cockpit():
                 st.caption(f"{iv}: {result['error']}")
             else:
                 log_activity("intraday_prediction_generated", ticker, result)
+                if result.get("duplicate_of"):
+                    repeats.append(iv)
             progress.progress((i + 1) / len(INTERVAL_SPECS))
         progress.empty()
+        if repeats:
+            st.caption(
+                f"Not logged again ({', '.join(repeats)}): those bars already have a "
+                "prediction in the log. The first call for each bar stands."
+            )
 
     ladder_quotes = None
     underlying_price = None

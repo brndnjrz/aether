@@ -578,7 +578,9 @@ def test_intraday_history_backfills_missing_indicator_snapshot_for_legacy_rows(i
 
 
 def test_history_appends_rather_than_overwrites(intraday_indicators_df, isolated_intraday_storage):
-    predict_intraday("TEST", "15m", df=intraday_indicators_df)
+    # Two different bars. A repeat from the same bar is deliberately not logged
+    # (see test_prediction_dedupe.py).
+    predict_intraday("TEST", "15m", df=intraday_indicators_df.iloc[:-1])
     predict_intraday("TEST", "15m", df=intraday_indicators_df)
     assert len(get_intraday_prediction_history("TEST", "15m", resolve=False)) == 2
 

@@ -409,8 +409,10 @@ def test_predict_appends_without_overwriting(synthetic_indicators_df, isolated_s
     """Multiple predict() calls should append, not overwrite, the JSONL log."""
     from analysis.ml_prediction import predict, get_prediction_history
 
-    predict("ZZAPPEND", synthetic_indicators_df)
-    predict("ZZAPPEND", synthetic_indicators_df)
+    # Three different bars. A repeat from the same bar is deliberately not
+    # logged (see test_prediction_dedupe.py).
+    predict("ZZAPPEND", synthetic_indicators_df.iloc[:-2])
+    predict("ZZAPPEND", synthetic_indicators_df.iloc[:-1])
     predict("ZZAPPEND", synthetic_indicators_df)
 
     history = get_prediction_history("ZZAPPEND")
@@ -494,7 +496,7 @@ def test_evaluate_model_reflects_logged_predictions(synthetic_indicators_df, iso
     """evaluate_model()'s total_predictions must match what's actually in the log."""
     from analysis.ml_prediction import evaluate_model, predict
 
-    predict("ZZEVALHIST", synthetic_indicators_df)
+    predict("ZZEVALHIST", synthetic_indicators_df.iloc[:-1])
     predict("ZZEVALHIST", synthetic_indicators_df)
 
     result = evaluate_model("ZZEVALHIST", synthetic_indicators_df)

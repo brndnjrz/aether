@@ -2225,7 +2225,9 @@ def predict(
     # retrain triggers, and the horizon scoreboard all read, so a background loop
     # writing on every poll would silently corrupt all three.
     if persist:
-        save_prediction(ticker, result)
+        result.update(save_prediction(ticker, result))
+    else:
+        result.update({"logged": False, "duplicate_of": None, "log_note": "Not logged (persist=False)."})
 
     logger.info(
         f"predict: {ticker} complete — direction={direction} probability={result['probability']} "
@@ -2382,9 +2384,40 @@ def get_prediction_history(ticker: str, resolve: bool = True) -> pd.DataFrame:
     return df[empty_cols].reset_index(drop=True)
 
 
-def save_prediction(ticker: str, prediction: Dict[str, Any]) -> None:
+def _find_logged_bar(path: Path, key: str, value: Any) -> Optional[Dict[str, Any]]:
+    """The first logged record whose `key` equals `value`, or None."""
+    if value is None or not path.exists():
+        return None
+    for rec in _read_jsonl(path):
+        if rec.get(key) == value:
+            return rec
+    return None
+
+
+def _duplicate_result(existing: Dict[str, Any], bar_label: str) -> Dict[str, Any]:
+    return {
+        "logged": False,
+        "duplicate_of": existing.get("predicted_at"),
+        "log_note": (
+            f"Not logged: a prediction from the {bar_label} bar is already in the "
+            f"log (made {existing.get('predicted_at')}, {existing.get('direction')}). "
+            "One prediction per bar keeps the live win rate from counting the same "
+            "outcome twice. The first call for a bar stands."
+        ),
+    }
+
+
+def save_prediction(ticker: str, prediction: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Append a prediction record to the JSONL log for a ticker.
+    Append a prediction record to the JSONL log for a ticker, at most once per bar.
+
+    Predictions come only from finished bars, so a second prediction on the same
+    day is made from the same bar_date and grades against the same outcome.
+    Logging it would count one outcome twice and inflate the live sample size.
+    The first prediction for a bar is kept, even if the model was retrained in
+    between, so a call cannot be re-rolled until it looks better.
+
+    Returns {"logged": bool, "duplicate_of": predicted_at or None, "log_note": str}.
 
     Each line in the JSONL file is a self-contained prediction event with a
     timestamp. The `actual_outcome` and `correct` fields are initially None
@@ -2418,10 +2451,22 @@ def save_prediction(ticker: str, prediction: Dict[str, Any]) -> None:
             "actual_outcome": None,
             "correct": None,
         }
-        with open(path, "a") as f:
-            f.write(json.dumps(record) + "\n")
+        # Check and append under the lock, so two quick clicks cannot both pass
+        # the check before either has written.
+        with _jsonl_lock(path):
+            existing = _find_logged_bar(path, "bar_date", record["bar_date"])
+            if existing is not None:
+                logger.info(
+                    "save_prediction: %s already has a prediction from bar %s — not logged",
+                    ticker, record["bar_date"],
+                )
+                return _duplicate_result(existing, str(record["bar_date"]))
+            with open(path, "a") as f:
+                f.write(json.dumps(record) + "\n")
+        return {"logged": True, "duplicate_of": None, "log_note": "Logged."}
     except Exception as exc:
         logger.warning("save_prediction: failed to write log for %s: %s", ticker, exc)
+        return {"logged": False, "duplicate_of": None, "log_note": f"Not logged: write failed ({exc})."}
 
 
 def resolve_predictions(ticker: str) -> int:

@@ -72,6 +72,8 @@ from analysis.ml_prediction import (
     _logreg_config,
     _majority_class_baseline,
     _price_sanity_error,
+    _duplicate_result,
+    _find_logged_bar,
     _read_jsonl,
     _UNSET,
     _reliability_from_holdout,
@@ -1373,7 +1375,9 @@ def predict_intraday(
         "ensemble_weights": ensemble_weights,
     }
     if persist:
-        save_intraday_prediction(ticker, interval, result)
+        result.update(save_intraday_prediction(ticker, interval, result))
+    else:
+        result.update({"logged": False, "duplicate_of": None, "log_note": "Not logged (persist=False)."})
     logger.info(
         "predict_intraday: %s %s direction=%s prob=%.4f confidence=%s",
         ticker, interval, direction, ensemble, confidence,
@@ -1491,8 +1495,14 @@ _HISTORY_COLS = ["date", "direction", "probability", "confidence",
                  "threshold_pct"]
 
 
-def save_intraday_prediction(ticker: str, interval: str, prediction: Dict[str, Any]) -> None:
-    """Append one prediction to the interval-scoped JSONL log."""
+def save_intraday_prediction(ticker: str, interval: str, prediction: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Append one prediction to the interval-scoped JSONL log, at most once per bar.
+
+    Same rule as ml_prediction.save_prediction: a second prediction from the same
+    finished bar grades against the same outcome, so it is not logged, and the
+    first call for a bar stands. Returns {"logged", "duplicate_of", "log_note"}.
+    """
     path = _predictions_path(ticker, interval)
     try:
         record = {
@@ -1517,10 +1527,20 @@ def save_intraday_prediction(ticker: str, interval: str, prediction: Dict[str, A
             "actual_outcome": None,
             "correct": None,
         }
-        with open(path, "a") as f:
-            f.write(json.dumps(record) + "\n")
+        with _jsonl_lock(path):
+            existing = _find_logged_bar(path, "bar_timestamp", record["bar_timestamp"])
+            if existing is not None:
+                logger.info(
+                    "save_intraday_prediction: %s %s already has a prediction from bar %s — not logged",
+                    ticker, interval, record["bar_timestamp"],
+                )
+                return _duplicate_result(existing, str(record["bar_timestamp"]))
+            with open(path, "a") as f:
+                f.write(json.dumps(record) + "\n")
+        return {"logged": True, "duplicate_of": None, "log_note": "Logged."}
     except Exception as exc:
         logger.warning("save_intraday_prediction: write failed for %s: %s", ticker, exc)
+        return {"logged": False, "duplicate_of": None, "log_note": f"Not logged: write failed ({exc})."}
 
 
 def get_intraday_prediction_history(
