@@ -18,6 +18,7 @@ from config.tz import MARKET_TZ, now_et
 
 logger = logging.getLogger(__name__)
 _cache: Dict[str, Dict] = {}
+_NEGATIVE_CACHE_TTL = 60  # seconds a "no options listed" answer is reused
 
 
 def _fresh(entry: dict, ttl: int) -> bool:
@@ -33,15 +34,29 @@ def get_options_chain(ticker: str, expiry: Optional[str] = None, ttl: int = 600)
     if key in _cache and _fresh(_cache[key], ttl):
         logger.debug(f"get_options_chain cache hit for {ticker} ({expiry or 'nearest'})")
         return _cache[key]["data"]
+    # A ticker with no listed options used to re-hit the provider on every
+    # rerun, because only successes were cached. Remember the miss briefly.
+    miss_key = f"chain_miss_{ticker}"
+    if miss_key in _cache and _fresh(_cache[miss_key], _NEGATIVE_CACHE_TTL):
+        return _cache[miss_key]["data"]
 
     try:
         t = yf.Ticker(ticker)
         expirations = t.options
         if not expirations:
             logger.warning(f"No options chain available for {ticker}")
-            return {"error": "No options available for this ticker", "ticker": ticker}
+            miss = {"error": "No options available for this ticker", "ticker": ticker}
+            _cache[miss_key] = {"data": miss, "ts": time.time()}
+            return miss
 
         target_expiry = expiry if expiry in expirations else expirations[0]
+        # The requested expiry may not exist (it falls back to the nearest), so
+        # cache under the expiry actually fetched too. Otherwise the same chain
+        # was fetched and stored once per spelling of the request.
+        canonical_key = f"chain_{ticker}_{target_expiry}"
+        if canonical_key in _cache and _fresh(_cache[canonical_key], ttl):
+            _cache[key] = _cache[canonical_key]
+            return _cache[canonical_key]["data"]
         chain = t.option_chain(target_expiry)
         current_price = get_price_history(ticker, period="5d", interval="1d")
         current_price = float(current_price["Close"].iloc[-1]) if current_price is not None else None
@@ -54,7 +69,9 @@ def get_options_chain(ticker: str, expiry: Optional[str] = None, ttl: int = 600)
             "calls": chain.calls,
             "puts": chain.puts,
         }
-        _cache[key] = {"data": result, "ts": time.time()}
+        entry = {"data": result, "ts": time.time()}
+        _cache[key] = entry
+        _cache[canonical_key] = entry
         logger.info(
             f"Fetched options chain for {ticker}: expiry={target_expiry} "
             f"calls={len(result['calls'])} puts={len(result['puts'])}"
@@ -81,6 +98,10 @@ def calculate_iv_rank(ticker: str, ttl: int = 600) -> Dict[str, Any]:
         if df is None or len(df) < 30:
             logger.warning(f"IVR calculation: insufficient price history for {ticker}")
             return {"iv_rank": 50, "iv_percentile": 50, "hv_30": 0, "hv_10": 0, "status": "insufficient_data"}
+        # Copy first: get_price_history returns its module-cache object, and
+        # the columns added below were being written into every other caller's
+        # view of the same cached frame.
+        df = df.copy()
 
         df["returns"] = df["Close"].pct_change()
         df["hv_10"] = df["returns"].rolling(10).std() * np.sqrt(252) * 100

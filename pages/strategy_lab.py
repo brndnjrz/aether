@@ -56,7 +56,8 @@ TAPE_PROXY_NOTICE = (
 
 @st.cache_data(ttl=60)
 def _load_5m(ticker: str):
-    df = get_price_history(ticker, period="5d", interval="5m")
+    # ttl matches the wrapper; the module cache underneath defaults to 300s.
+    df = get_price_history(ticker, period="5d", interval="5m", ttl=60)
     if df is None or df.empty:
         logger.debug(f"[strategy_lab] 5m load for {ticker} came back empty")
         return None
@@ -384,7 +385,7 @@ def _load_orbc_intraday(ticker: str, interval: str):
     than NaN for the first 20 bars of the session (which would silently skip
     every filter on today's signal).
     """
-    df = get_price_history(ticker, period="60d", interval=interval)
+    df = get_price_history(ticker, period="60d", interval=interval, ttl=60)
     if df is None or df.empty:
         logger.debug(f"[strategy_lab] ORBC {interval} load for {ticker} came back empty")
         return None

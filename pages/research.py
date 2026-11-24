@@ -20,9 +20,18 @@ from data.options_data import calculate_iv_rank
 from ai.stock_brief import generate_stock_brief, generate_thesis_prompt, format_ai_markdown
 from ai.client import ai_available
 from config.tz import now_et
-from config.settings import IVR_HIGH, IVR_LOW
+from config.settings import IVR_HIGH, IVR_LOW, PRICE_CACHE_TTL
 
 logger = logging.getLogger(__name__)
+
+
+@st.cache_data(ttl=PRICE_CACHE_TTL, show_spinner=False)
+def _indicators_for(ticker: str, period: str) -> Optional[pd.DataFrame]:
+    """Price history plus indicators, computed once per TTL instead of every rerun."""
+    df_raw = get_price_history(ticker, period=period)
+    if df_raw is None or df_raw.empty:
+        return None
+    return calculate_indicators(df_raw)
 
 # ML prediction — optional import so page still works if xgboost not installed
 try:
@@ -66,17 +75,16 @@ def render():
         st.session_state["_research_last_ticker"] = (ticker, period)
 
     with st.spinner(f"Loading {ticker}..."):
-        df_raw = get_price_history(ticker, period=period)
+        df = _indicators_for(ticker, period)
         info = get_ticker_info(ticker)
         fund_report = full_fundamental_report(ticker)
 
-    if df_raw is None or df_raw.empty:
+    if df is None or df.empty:
         logger.warning(f"[research] No price data found for {ticker} ({period}) — showing error to user")
         st.error(f"No data found for {ticker}")
         return
 
-    logger.debug(f"[research] Price history for {ticker} loaded with {len(df_raw)} rows")
-    df = calculate_indicators(df_raw)
+    logger.debug(f"[research] Price history for {ticker} loaded with {len(df)} rows")
     signals = get_signal_summary(df)
     regime = detect_regime(df, ticker)
     current_price = float(df["Close"].iloc[-1])
@@ -229,7 +237,7 @@ def render():
         _render_indicator_panel(df, signals, regime)
 
     with fund_tab:
-        _render_fundamentals(fund_report, df_raw, ticker)
+        _render_fundamentals(fund_report, df, ticker)
 
     with options_tab:
         _render_options_tab(ticker, current_price, regime)
