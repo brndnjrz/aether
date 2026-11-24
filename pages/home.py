@@ -146,7 +146,7 @@ def render():
                 margin=dict(l=0, r=0, t=10, b=0),
                 legend=dict(orientation="h", y=1.02),
             )
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
 
         with col_table:
             sector_df = pd.DataFrame([

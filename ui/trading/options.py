@@ -73,7 +73,7 @@ def _render_options_pnl_diagram(strategy: str, current_price: float):
         xaxis_title="Stock Price at Expiry", yaxis_title="P&L ($)",
         margin=dict(l=0, r=0, t=40, b=0),
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
     cols = st.columns(3)
     cols[0].metric("Max Profit", f"${result['max_profit']:.0f}")
@@ -189,7 +189,7 @@ def _render_options():
             if iv_metrics.get("atm_iv"):
                 fig.add_hline(y=iv_metrics["atm_iv"], line_color="red", line_dash="dot", annotation_text=f"Current IV {iv_metrics['atm_iv']:.1f}%")
             fig.update_layout(template="plotly_dark" if st.context.theme.type == "dark" else "plotly_white", height=300, yaxis_title="Volatility (%)", margin=dict(l=0, r=0, t=10, b=0))
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
 
     st.markdown("---")
     st.markdown("#### Options Chain")

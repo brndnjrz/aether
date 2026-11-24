@@ -6,6 +6,20 @@ import streamlit as st
 import sys, os
 sys.path.insert(0, os.path.dirname(__file__))
 
+# Send the app's own log lines to the terminal. Without a handler, Python only
+# prints WARNING and above, so training progress ("train_model: starting",
+# holdout accuracy, which settings won) never appeared. Set AETHER_LOG_LEVEL=DEBUG
+# for more detail or WARNING for less. basicConfig is a no-op after the first
+# Streamlit rerun, so this does not stack handlers.
+logging.basicConfig(
+    level=os.getenv("AETHER_LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    datefmt="%H:%M:%S",
+)
+# Third-party libraries are chatty at INFO; keep them to warnings.
+for _noisy in ("yfinance", "urllib3", "peewee", "httpx", "httpcore", "matplotlib"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
+
 logger = logging.getLogger(__name__)
 
 st.set_page_config(

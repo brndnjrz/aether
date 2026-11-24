@@ -170,7 +170,7 @@ def _render_prediction_card(result: dict):
     col_gauge, col_stats = st.columns([1, 1])
 
     with col_gauge:
-        st.plotly_chart(fig_gauge, use_container_width=True)
+        st.plotly_chart(fig_gauge, width="stretch")
         st.caption("Neutral zone: 45–55% — no directional call issued. Shown on a 35–65% axis so the display never implies more precision than the model supports.")
 
     with col_stats:
@@ -248,7 +248,7 @@ def _render_price_path(price_path: dict):
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(17,17,27,0.6)" if st.context.theme.type == "dark" else "rgba(255,255,255,0.6)",
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
     table_df = pd.DataFrame([
         {
@@ -310,7 +310,7 @@ def _render_feature_importance(top_features):
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(17,17,27,0.6)" if st.context.theme.type == "dark" else "rgba(255,255,255,0.6)",
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
     st.caption(
         "Importance = average gain when a feature is used in a split. "
         "Higher means that feature contributed more decision weight to this prediction. "
@@ -568,7 +568,7 @@ def _render_prediction_history(ticker: str):
             paper_bgcolor="rgba(0,0,0,0)",
             plot_bgcolor="rgba(17,17,27,0.6)" if st.context.theme.type == "dark" else "rgba(255,255,255,0.6)",
         )
-        st.plotly_chart(fig_hist, use_container_width=True)
+        st.plotly_chart(fig_hist, width="stretch")
     else:
         st.caption(f"Only 1 prediction logged in {window_label} — not enough points yet to chart.")
 
@@ -866,7 +866,7 @@ def _render_similar_setups(setups: dict, horizon_days: int, direction: str):
             xaxis_title=f"{horizon_days}-day forward return (%)", yaxis_title="Setups",
             paper_bgcolor="rgba(0,0,0,0)",
         )
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
     if setups["is_thin"]:
         st.warning(

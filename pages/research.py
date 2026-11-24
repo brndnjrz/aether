@@ -329,7 +329,7 @@ def _render_price_chart(df: pd.DataFrame, ticker: str, sr: dict, trendlines: Opt
         legend=dict(orientation="h", y=1.02),
     )
     fig.update_yaxes(title_text="RSI", row=3, col=1)
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 
 def _render_indicator_panel(df: pd.DataFrame, signals: dict, regime: dict):

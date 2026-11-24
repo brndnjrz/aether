@@ -322,7 +322,7 @@ def _render_daytrading():
     fig.update_layout(template="plotly_dark" if st.context.theme.type == "dark" else "plotly_white", height=520, margin=dict(l=0, r=80, t=10, b=0),
                       xaxis_rangeslider_visible=False, legend=dict(orientation="h", y=1.02))
     fig.update_yaxes(title_text="Volume", row=2, col=1)
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
     st.markdown("---")
     kl_col, or_col = st.columns([1, 1])
@@ -577,7 +577,7 @@ def _render_daytrading():
 
                 fig2.update_layout(template="plotly_dark" if st.context.theme.type == "dark" else "plotly_white", height=350, margin=dict(l=0, r=0, t=10, b=0))
                 fig2.update_yaxes(range=[0, 100], row=1, col=1)
-                st.plotly_chart(fig2, use_container_width=True)
+                st.plotly_chart(fig2, width="stretch")
 
     with tab_bt:
         with st.expander("Backtest: MACD Bullish Cross (2yr history)", expanded=True):
@@ -623,10 +623,10 @@ def _render_daytrading():
                     ))
                     eq_fig.update_layout(template="plotly_dark" if st.context.theme.type == "dark" else "plotly_white", height=280, margin=dict(l=0, r=0, t=10, b=0),
                                           yaxis_title="Portfolio Value ($)")
-                    st.plotly_chart(eq_fig, use_container_width=True)
+                    st.plotly_chart(eq_fig, width="stretch")
 
                     with st.expander("Trade log", expanded=False):
-                        st.dataframe(pd.DataFrame(result["trades"]), use_container_width=True, hide_index=True)
+                        st.dataframe(pd.DataFrame(result["trades"]), width="stretch", hide_index=True)
 
     with tab_weights:
         _render_signal_weights(

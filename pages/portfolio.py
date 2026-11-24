@@ -128,7 +128,7 @@ def _render_equity_curve(df: pd.DataFrame):
     )
     fig.add_hline(y=0, line_dash="dot", line_color="gray", line_width=1)
     fig.update_layout(height=280, margin=dict(l=0, r=0, t=10, b=0))
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
     total = ordered["cumulative_pnl"].iloc[-1]
     c1, c2, c3 = st.columns(3)
@@ -157,7 +157,7 @@ def _render_rolling_win_rate(df: pd.DataFrame, window: int = 10):
     fig.add_hline(y=50, line_dash="dot", line_color="gray", line_width=1)
     fig.update_traces(line_color="#2196f3", mode="lines+markers", marker=dict(size=5))
     fig.update_layout(height=280, margin=dict(l=0, r=0, t=10, b=0), yaxis=dict(range=[0, 100]))
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -209,7 +209,7 @@ def _render_win_rate_by(df: pd.DataFrame, group_col: str, title: str, order: lis
     )
     fig.update_traces(texttemplate="n=%{text}", textposition="outside")
     fig.update_layout(height=280, margin=dict(l=0, r=0, t=20, b=0))
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 
 def _render_pnl_distribution(df: pd.DataFrame):
@@ -229,7 +229,7 @@ def _render_pnl_distribution(df: pd.DataFrame):
     )
     fig.add_vline(x=0, line_dash="dot", line_color="gray", line_width=1)
     fig.update_layout(height=280, margin=dict(l=0, r=0, t=20, b=0), legend=dict(orientation="h", y=1.1), bargap=0.05)
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 
 def _render_hold_time_vs_return(df: pd.DataFrame):
@@ -251,7 +251,7 @@ def _render_hold_time_vs_return(df: pd.DataFrame):
     fig.add_hline(y=0, line_dash="dot", line_color="gray", line_width=1)
     fig.update_xaxes(type="log")
     fig.update_layout(height=280, margin=dict(l=0, r=0, t=20, b=0), legend=dict(orientation="h", y=1.1))
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 
 # ══════════════════════════════════════════════════════════════════════════

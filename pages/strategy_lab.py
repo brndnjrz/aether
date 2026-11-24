@@ -156,7 +156,7 @@ def _render_scanner(ticker: str):
 
     fig.update_layout(template=theme, height=800, margin=dict(l=0, r=0, t=40, b=0), xaxis_rangeslider_visible=False)
     fig.update_xaxes(rangeslider_visible=False)
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
     st.markdown("---")
     if setup["setup_valid"]:
@@ -635,7 +635,7 @@ def _orbc_signal_chart(session_df: pd.DataFrame, orange: dict, signals: list, re
         xaxis_rangeslider_visible=False, legend=dict(orientation="h", y=1.06),
     )
     fig.update_xaxes(rangeslider_visible=False)
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 
 def _render_orbc_scanner(ticker: str, config: ORBCConfig, interval: str):

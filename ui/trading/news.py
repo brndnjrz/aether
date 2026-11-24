@@ -66,7 +66,7 @@ def _render_news():
         labels={"x": "", "y": "% of headlines"},
     )
     fig.update_layout(template="plotly_dark" if st.context.theme.type == "dark" else "plotly_white", showlegend=False, height=280, margin=dict(l=0, r=0, t=10, b=0))
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
     st.markdown("---")
     st.markdown("**Recent Headlines**")
