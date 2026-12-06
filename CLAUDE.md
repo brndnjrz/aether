@@ -15,10 +15,10 @@ and how a user drives it — this file is conventions, commands, and traps.
 
 ```bash
 streamlit run app.py          # run the dashboard (localhost:8501)
-pytest tests/ -q              # full suite (436 tests), ~15 min, no network needed —
-                               # the ML training stages in test_ml_prediction.py /
-                               # test_intraday_prediction.py / test_model_comparison.py
-                               # dominate the runtime; run subsets while iterating
+pytest tests/ -q              # full suite (~540 tests), ~2 min, no network needed.
+                               # tests/conftest.py's autouse fast_model_config shrinks
+                               # models and search grids; tests marked
+                               # @pytest.mark.full_models run at production settings
 pytest tests/test_horizon_clock.py tests/test_options_tradeability.py -q   # ~2s
 pytest tests/test_orbc_strategy.py -q   # fast subset, ~3s
 python3 -m py_compile <files> # quick syntax check before running anything slow
@@ -31,6 +31,11 @@ sqlite3 storage/journal.db "select * from activity_log"
   Never import `streamlit` there; it makes the logic untestable.
 - `pages/` are **display-only**. Detection/scoring/backtest logic belongs in
   `analysis/`. If a page starts computing, move it.
+- `pages/trading.py` is only the entry point. Its sections live in `ui/trading/`
+  (daytrading, options, news, predictions, predictions_daily,
+  predictions_intraday, horizon_cockpit, common), a plain package, so importing
+  a section runs nothing. Only the selected section renders: the page uses a
+  segmented control, not `st.tabs`, which runs every tab on every rerun.
 - Every `pages/*.py` calls `render()` at module level, so **importing a page runs
   it**. Streamlit tolerates this in bare mode (`test_pages_trading_imports_cleanly`
   relies on it as an import-crash guard), but a page that fetches on load will hit
@@ -55,6 +60,13 @@ sqlite3 storage/journal.db "select * from activity_log"
   `orbc_strategy.to_market_tz()`.
 - Time-of-day comparisons (market open, entry cutoffs) must happen *after*
   normalizing to `MARKET_TZ`.
+- **Finished bars only.** The provider returns the still-forming bar (today's
+  daily bar before the close, the current intraday bar). Every model path
+  (train, predict, evaluate, compare) and both resolvers call
+  `data.price_data.drop_incomplete_bars()`. A daily bar is final at 16:00 ET +
+  `DAILY_BAR_SETTLE_MINUTES`. Consequence: a daily prediction made during market
+  hours is from the previous close, and records carry `bar_date`, which grading
+  counts `horizon_days` bars forward from, exactly as the label does.
 
 ## Backtest conventions
 
@@ -77,6 +89,9 @@ sqlite3 storage/journal.db "select * from activity_log"
 - `storage/` holds **real trained models and real trade history** and is
   gitignored. Tests must never write there — use the `isolated_storage` fixture
   (monkeypatches `ml_prediction._STORAGE_DIR` to `tmp_path`).
+- Statistical tests (random walk not reliable, holdout significance) depend on
+  model capacity. Mark them `@pytest.mark.full_models` so the fast fixture
+  leaves them at production settings.
 - No network in tests. yfinance is unreachable in sandbox/CI. Use the synthetic
   fixtures in `tests/conftest.py`:
   - `synthetic_indicators_df` — daily OHLCV through real `calculate_indicators()`
@@ -95,6 +110,13 @@ sqlite3 storage/journal.db "select * from activity_log"
   `_run_walk_forward` / `_xgb_config` / `_rf_config` / `_filter_directional`
   **read-only**; keep it that way. Storage is interval-scoped
   (`SPY_15m_xgb.pkl`) so the two never collide.
+- **Both models hold out a tail before any search.** Daily: last 20% of bars,
+  purged by `horizon_days` *bars*. Intraday: last 20% moved back to a session
+  boundary (labels never cross a session, so no extra purge), skipped with a
+  logged reason when the search portion would be too thin. When a holdout is
+  usable, `_reliability_from_holdout()` decides `is_reliable` for training *and*
+  for `evaluate_model`, and intraday tradeability uses `decision_accuracy` (the
+  holdout figure), not the walk-forward one, which carries search selection bias.
 - **Intraday labels need two guards.** Forward returns must not cross a session
   boundary, and the neutral band must scale with *trailing* volatility (a
   full-series sigma makes each label depend on future bars). A fixed percentage

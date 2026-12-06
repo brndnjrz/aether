@@ -512,7 +512,9 @@ def test_two_intervals_coexist_without_overwriting(isolated_intraday_storage):
     from analysis.indicators import calculate_indicators
 
     df15 = calculate_indicators(make_intraday_history(n_sessions=40, bars_per_session=26, interval_minutes=15))
-    df30 = calculate_indicators(make_intraday_history(n_sessions=40, bars_per_session=13, interval_minutes=30))
+    # 60 sessions, about what the provider's 60-day cap returns for 30m. 40
+    # sessions of 13 bars leaves fewer directional rows than training needs.
+    df30 = calculate_indicators(make_intraday_history(n_sessions=60, bars_per_session=13, interval_minutes=30))
 
     r15 = train_intraday_model("TEST", "15m", df=df15)
     r30 = train_intraday_model("TEST", "30m", df=df30)
@@ -576,7 +578,9 @@ def test_intraday_history_backfills_missing_indicator_snapshot_for_legacy_rows(i
 
 
 def test_history_appends_rather_than_overwrites(intraday_indicators_df, isolated_intraday_storage):
-    predict_intraday("TEST", "15m", df=intraday_indicators_df)
+    # Two different bars. A repeat from the same bar is deliberately not logged
+    # (see test_prediction_dedupe.py).
+    predict_intraday("TEST", "15m", df=intraday_indicators_df.iloc[:-1])
     predict_intraday("TEST", "15m", df=intraday_indicators_df)
     assert len(get_intraday_prediction_history("TEST", "15m", resolve=False)) == 2
 

@@ -56,7 +56,8 @@ TAPE_PROXY_NOTICE = (
 
 @st.cache_data(ttl=60)
 def _load_5m(ticker: str):
-    df = get_price_history(ticker, period="5d", interval="5m")
+    # ttl matches the wrapper; the module cache underneath defaults to 300s.
+    df = get_price_history(ticker, period="5d", interval="5m", ttl=60)
     if df is None or df.empty:
         logger.debug(f"[strategy_lab] 5m load for {ticker} came back empty")
         return None
@@ -155,7 +156,7 @@ def _render_scanner(ticker: str):
 
     fig.update_layout(template=theme, height=800, margin=dict(l=0, r=0, t=40, b=0), xaxis_rangeslider_visible=False)
     fig.update_xaxes(rangeslider_visible=False)
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
     st.markdown("---")
     if setup["setup_valid"]:
@@ -384,7 +385,7 @@ def _load_orbc_intraday(ticker: str, interval: str):
     than NaN for the first 20 bars of the session (which would silently skip
     every filter on today's signal).
     """
-    df = get_price_history(ticker, period="60d", interval=interval)
+    df = get_price_history(ticker, period="60d", interval=interval, ttl=60)
     if df is None or df.empty:
         logger.debug(f"[strategy_lab] ORBC {interval} load for {ticker} came back empty")
         return None
@@ -634,7 +635,7 @@ def _orbc_signal_chart(session_df: pd.DataFrame, orange: dict, signals: list, re
         xaxis_rangeslider_visible=False, legend=dict(orientation="h", y=1.06),
     )
     fig.update_xaxes(rangeslider_visible=False)
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 
 def _render_orbc_scanner(ticker: str, config: ORBCConfig, interval: str):

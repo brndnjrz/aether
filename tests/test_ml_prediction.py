@@ -65,6 +65,7 @@ def test_train_model_happy_path(synthetic_indicators_df, isolated_storage):
     assert (isolated_storage / "ZZTEST_accuracy.json").exists()
 
 
+@pytest.mark.full_models
 def test_train_model_pure_random_walk_is_not_reliable(isolated_storage):
     """
     Reliability-gate sanity check: a pure random walk (drift=0, no real
@@ -154,6 +155,7 @@ def test_load_model_metadata_backfills_rf_hyperparam_overrides_for_legacy_files(
     assert meta["ensemble_weights"] == {"xgb": 0.65, "rf": 0.35}
 
 
+@pytest.mark.full_models
 def test_broadened_hyperparam_grid_still_falls_back_to_defaults_on_pure_random_walk(isolated_storage):
     """The larger XGB/RF search grids must not rubber-stamp a pure random
     walk as reliable — same drift=0.0 trick as the existing reliability-gate
@@ -407,8 +409,10 @@ def test_predict_appends_without_overwriting(synthetic_indicators_df, isolated_s
     """Multiple predict() calls should append, not overwrite, the JSONL log."""
     from analysis.ml_prediction import predict, get_prediction_history
 
-    predict("ZZAPPEND", synthetic_indicators_df)
-    predict("ZZAPPEND", synthetic_indicators_df)
+    # Three different bars. A repeat from the same bar is deliberately not
+    # logged (see test_prediction_dedupe.py).
+    predict("ZZAPPEND", synthetic_indicators_df.iloc[:-2])
+    predict("ZZAPPEND", synthetic_indicators_df.iloc[:-1])
     predict("ZZAPPEND", synthetic_indicators_df)
 
     history = get_prediction_history("ZZAPPEND")
@@ -492,7 +496,7 @@ def test_evaluate_model_reflects_logged_predictions(synthetic_indicators_df, iso
     """evaluate_model()'s total_predictions must match what's actually in the log."""
     from analysis.ml_prediction import evaluate_model, predict
 
-    predict("ZZEVALHIST", synthetic_indicators_df)
+    predict("ZZEVALHIST", synthetic_indicators_df.iloc[:-1])
     predict("ZZEVALHIST", synthetic_indicators_df)
 
     result = evaluate_model("ZZEVALHIST", synthetic_indicators_df)

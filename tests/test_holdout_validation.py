@@ -119,9 +119,9 @@ def test_holdout_evaluator_reports_too_few_rows_rather_than_a_number(isolated_st
 @pytest.mark.parametrize("horizon", [3, 5, 10])
 def test_holdout_starts_strictly_after_the_label_gap(isolated_storage, horizon):
     """
-    The last training rows' label windows extend `horizon` days forward, so rows
+    The last training rows' label windows extend `horizon` bars forward, so rows
     immediately after the split resolve against outcomes the model was fitted on.
-    Every holdout row must therefore sit beyond search_end + horizon.
+    Every holdout row must therefore sit more than `horizon` bars past search_end.
 
     Asserted on the boundary rather than on the row count: horizon changes the row
     count in two opposing directions at once (a wider gap removes rows, but longer
@@ -137,7 +137,10 @@ def test_holdout_starts_strictly_after_the_label_gap(isolated_storage, horizon):
         {"xgb": 0.65, "rf": 0.35}, search_end,
     )
     assert out["holdout_start"] is not None, out["reason"]
-    assert pd.Timestamp(out["holdout_start"]) > search_end + pd.Timedelta(days=horizon)
+    # Counted in bars, like the label (Close.shift(-horizon)). A calendar-day
+    # gap is only ~5/7 as many bars and let the first holdout rows overlap.
+    first_test_pos = df.index.get_loc(pd.Timestamp(out["holdout_start"]))
+    assert first_test_pos > df.index.get_loc(search_end) + horizon
 
 
 def test_holdout_evaluator_degrades_to_a_reason_on_bad_input(isolated_storage):
@@ -154,6 +157,7 @@ def test_holdout_evaluator_degrades_to_a_reason_on_bad_input(isolated_storage):
 
 # ── The reliability gate ─────────────────────────────────────────────────────
 
+@pytest.mark.full_models
 def test_reliability_requires_beating_the_baseline_by_more_than_the_error_bar(
     isolated_storage,
 ):
@@ -178,6 +182,7 @@ def test_reliability_requires_beating_the_baseline_by_more_than_the_error_bar(
         assert result["holdout_accuracy"] >= 0.52
 
 
+@pytest.mark.full_models
 def test_a_model_losing_to_the_baseline_is_never_reliable(isolated_storage):
     """
     Strongly trending history makes the majority class dominant. A model can post a

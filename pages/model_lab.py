@@ -514,7 +514,7 @@ def _render_accuracy_trend(ticker: str, history: pd.DataFrame, model_label: str,
         showlegend=False,
         paper_bgcolor="rgba(0,0,0,0)",
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
     st.caption(
         f"Rolling window of {DEFAULT_ROLLING_WINDOW} resolved predictions (fewer early on — "
         "hover for the window size at each point). Orange dotted lines mark retrains, so a "

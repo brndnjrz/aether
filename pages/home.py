@@ -9,8 +9,27 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from data.macro_data import get_market_overview, get_sp500_regime, get_sector_performance, get_vix_data
 from portfolio.activity_log import EVENT_LABELS
+from config.settings import PRICE_CACHE_TTL
 
 logger = logging.getLogger(__name__)
+
+
+@st.cache_data(ttl=PRICE_CACHE_TTL, show_spinner=False)
+def _sp500_regime_markov() -> dict:
+    """
+    Fit the S&P 500 Markov regime model at most once per PRICE_CACHE_TTL.
+
+    It ran uncached on every rerun before, so any click on Home refit a model
+    over two years of daily bars.
+    """
+    from data.price_data import get_price_history
+    from analysis.indicators import calculate_indicators
+    from analysis.regime_markov import analyze_regime_markov
+
+    sp500_df = get_price_history("^GSPC", period="2y", interval="1d")
+    if sp500_df is None or sp500_df.empty:
+        return {"available": False, "reason": "No S&P 500 price history available."}
+    return analyze_regime_markov(calculate_indicators(sp500_df), "S&P 500")
 
 
 def render():
@@ -83,16 +102,7 @@ def render():
     st.markdown("---")
     st.subheader("Market Regime (Markov)")
     with st.spinner("Fitting regime model..."):
-        from data.price_data import get_price_history
-        from analysis.indicators import calculate_indicators
-        from analysis.regime_markov import analyze_regime_markov
-
-        sp500_df = get_price_history("^GSPC", period="2y", interval="1d")
-        regime_markov = (
-            analyze_regime_markov(calculate_indicators(sp500_df), "S&P 500")
-            if sp500_df is not None and not sp500_df.empty
-            else {"available": False, "reason": "No S&P 500 price history available."}
-        )
+        regime_markov = _sp500_regime_markov()
 
     if not regime_markov["available"]:
         logger.debug(f"[home] Regime Markov unavailable: {regime_markov['reason']}")
@@ -136,7 +146,7 @@ def render():
                 margin=dict(l=0, r=0, t=10, b=0),
                 legend=dict(orientation="h", y=1.02),
             )
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
 
         with col_table:
             sector_df = pd.DataFrame([

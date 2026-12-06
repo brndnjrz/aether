@@ -190,3 +190,73 @@ def isolated_intraday_storage(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ip, "_STORAGE_DIR", tmp_path)
     return tmp_path
+
+
+# ── Fast model configuration for the test suite ─────────────────────────────
+#
+# Each train_model() call runs a label search, two hyperparameter searches and a
+# full walk-forward, at production model sizes (200-400 XGBoost trees, 100 RF
+# trees, multi-threaded). Repeated across ~55 training calls, that was ~14
+# minutes per suite run. Most tests check plumbing (files written, keys present,
+# versions archived), which does not need production-sized models.
+#
+# This autouse fixture shrinks the models and the search grids for every test.
+# Tests whose assertion is statistical — "a random walk must not be judged
+# reliable", "holdout accuracy is honest" — depend on real model capacity and
+# are marked @pytest.mark.full_models to opt out and run at production settings.
+
+_FAST_TREES = 30
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "full_models: run with production model sizes and search grids "
+        "(statistical tests whose result depends on model capacity)",
+    )
+
+
+@pytest.fixture(autouse=True)
+def fast_model_config(request, monkeypatch):
+    if request.node.get_closest_marker("full_models"):
+        yield
+        return
+
+    import analysis.ml_prediction as mp
+
+    def _shrink(fn):
+        def wrapped(*args, **kwargs):
+            cfg = fn(*args, **kwargs)
+            if "n_estimators" in cfg:
+                cfg["n_estimators"] = min(cfg["n_estimators"], _FAST_TREES)
+            if "n_jobs" in cfg:
+                # Thread start-up costs more than it saves on ~500-row fits.
+                cfg["n_jobs"] = 1
+            return cfg
+        wrapped.__wrapped__ = fn
+        return wrapped
+
+    fast = {
+        "_xgb_config": _shrink(mp._xgb_config),
+        "_rf_config": _shrink(mp._rf_config),
+        "_gbc_config": _shrink(mp._gbc_config),
+    }
+    # Keep each grid's first entry, the baseline that tests compare against,
+    # plus one real alternative so the search still has something to choose.
+    fast_xgb_grid = [{}, {"max_depth": 3, "learning_rate": 0.1, "n_estimators": _FAST_TREES}]
+    fast_rf_grid = [{}, {"max_depth": 4, "min_samples_leaf": 30}]
+
+    try:
+        import analysis.intraday_prediction as ip
+    except Exception:
+        ip = None
+
+    for mod in (mp, ip):
+        if mod is None:
+            continue
+        for name, fn in fast.items():
+            if hasattr(mod, name):
+                monkeypatch.setattr(mod, name, fn)
+    monkeypatch.setattr(mp, "HYPERPARAM_SEARCH_GRID", fast_xgb_grid)
+    monkeypatch.setattr(mp, "RF_HYPERPARAM_SEARCH_GRID", fast_rf_grid)
+    yield

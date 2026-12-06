@@ -9,8 +9,9 @@ Provider selection via AI_PROVIDER env var:
 Model defaults: CLAUDE_MODEL and OLLAMA_MODEL in config/settings.py.
 """
 import logging
+import time
 import requests
-from typing import Optional
+from typing import Dict, Optional
 from config.settings import (
     ANTHROPIC_API_KEY, CLAUDE_MODEL,
     AI_PROVIDER, OLLAMA_BASE_URL, OLLAMA_MODEL,
@@ -21,16 +22,28 @@ logger = logging.getLogger(__name__)
 
 # ── Ollama ────────────────────────────────────────────────────────────────────
 
+# How long a reachability answer is reused. Pages call ai_available() several
+# times per rerun, and each uncached probe could block for the 2s timeout when
+# Ollama is down or remote, so one click could stall for ~6s.
+_OLLAMA_PROBE_TTL_S = 30.0
+_ollama_probe: Dict[str, float] = {}  # {"checked_at": monotonic seconds, "ok": 0.0 | 1.0}
+
+
 def _ollama_available() -> bool:
-    """Return True if the Ollama server is reachable."""
+    """Return True if the Ollama server is reachable. Cached for _OLLAMA_PROBE_TTL_S."""
+    now = time.monotonic()
+    checked_at = _ollama_probe.get("checked_at")
+    if checked_at is not None and now - checked_at < _OLLAMA_PROBE_TTL_S:
+        return bool(_ollama_probe["ok"])
     try:
         r = requests.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=2)
         available = r.status_code == 200
         logger.debug(f"Ollama availability check at {OLLAMA_BASE_URL}: {available}")
-        return available
     except Exception:
         logger.debug(f"Ollama not reachable at {OLLAMA_BASE_URL}")
-        return False
+        available = False
+    _ollama_probe.update({"checked_at": now, "ok": 1.0 if available else 0.0})
+    return available
 
 
 def _ask_ollama(prompt: str, system: str = "", max_tokens: int = 1500, model: Optional[str] = None) -> Optional[str]:
