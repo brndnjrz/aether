@@ -31,6 +31,17 @@ FUNDAMENTALS_CACHE_TTL = 3600   # 1 hour
 OPTIONS_CACHE_TTL = 600     # 10 minutes
 NEWS_CACHE_TTL = 900        # 15 minutes
 
+# UI shell (ui/shell.py, ui/charts.py)
+DEFAULT_TICKER = "SPY"
+DEFAULT_WATCHLIST = ["SPY", "QQQ", "IWM", "AAPL", "NVDA", "MSFT", "TSLA", "AMD"]
+WATCHLIST_CACHE_TTL = 60        # sidebar quotes; 1-day bars, so a minute is plenty
+# Default panes for the multi-timeframe grid, by layout size.
+CHART_GRID_DEFAULTS = {
+    1: ["1D"],
+    2: ["15m", "1D"],
+    4: ["5m", "1h", "1D", "1W"],
+}
+
 # Bar completeness. A daily bar is treated as final this many minutes after the
 # 4 PM ET close, so the closing auction print has landed. Until then the
 # provider's "today" bar is still forming and must not be used as a model input
