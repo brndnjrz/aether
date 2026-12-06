@@ -41,6 +41,18 @@ sqlite3 storage/journal.db "select * from activity_log"
   relies on it as an import-crash guard), but a page that fetches on load will hit
   the network. Prefer testing the `analysis/` module plus an import-contract
   assertion (see `test_page_import_contract_is_satisfied`).
+- **App shell lives in `ui/`.** `ui/shell.py` (sidebar, watchlist, market tape,
+  `page_header`), `ui/charts.py` (multi-timeframe grid, runs in `st.fragment`),
+  `ui/chart_figures.py` and `ui/ticker_sync.py` (both Streamlit-free, tested in
+  `tests/test_ui_shell.py`), `ui/theme.py` (restyles the built-in `plotly_dark` /
+  `plotly_white` templates in place, so existing `template=` call sites get the
+  theme for free). Theme colors live in `.streamlit/config.toml`.
+- **One active ticker.** `app.py` calls `sync_active_ticker()` before anything
+  renders; it writes the sidebar's `global_ticker` into every section's ticker
+  key (`ui/ticker_sync.SECTION_KEYS`). A new section with its own ticker box must
+  add its widget key there, or it won't follow the sidebar.
+- Chart-grid panes show the still-forming bar, like any charting platform. That
+  is display only; never feed `ui/chart_figures` output to a model.
 - `config/settings.py` centralizes thresholds. Don't hardcode a cutoff in a page.
 
 ## Timestamps — the recurring source of bugs

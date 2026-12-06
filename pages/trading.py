@@ -27,11 +27,21 @@ from ui.trading.daytrading import _render_daytrading
 from ui.trading.news import _render_news
 from ui.trading.options import _render_options
 from ui.trading.predictions import _render_predictions
+from ui.charts import render_chart_grid
+from ui.shell import active_ticker, page_header
 
 
 def render():
-    st.title("Trading Desk")
-    st.caption("Day Trading signals, Options analysis, News sentiment, and ML Predictions in one place.")
+    head, toggle = st.columns([5, 1.4], vertical_alignment="bottom")
+    with head:
+        page_header("Trading Desk", "Day trading · options · news · predictions")
+    # Charts pinned above whichever section is open, so a timeframe check never
+    # means leaving the section. Rendered in a fragment: its controls rerun
+    # only the charts, not the section below.
+    show_charts = toggle.toggle("Pin charts", value=True, key="td_pin_charts",
+                                help="Two timeframes of the active ticker above every section.")
+    if show_charts:
+        render_chart_grid(active_ticker(), key_prefix="td", default_layout=2, compact=True)
 
     # A section switcher, not st.tabs. st.tabs runs every tab's body on every
     # rerun and only hides the inactive ones, so moving one slider on Day

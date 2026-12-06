@@ -1,15 +1,28 @@
 """
-Market Dashboard — landing page with market overview, sector performance, and open positions.
+Command Center — landing page.
+
+Top to bottom: market tape, active-ticker snapshot, multi-timeframe chart grid,
+then the old Dashboard panels (sector performance, S&P Markov regime, open
+positions, recent activity) side by side instead of stacked.
+
+Display-only. The ticker comes from the sidebar (ui/shell.py).
 """
 import logging
-import streamlit as st
+import os
+import sys
+
 import pandas as pd
-import sys, os
+import plotly.graph_objects as go
+import streamlit as st
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from data.macro_data import get_market_overview, get_sp500_regime, get_sector_performance, get_vix_data
-from portfolio.activity_log import EVENT_LABELS
 from config.settings import PRICE_CACHE_TTL
+from data.macro_data import get_sector_performance
+from portfolio.activity_log import EVENT_LABELS
+from ui.charts import load_timeframe, render_chart_grid
+from ui.shell import active_ticker, page_header, render_market_tape
+from ui.theme import BEAR, BULL, plotly_template
 
 logger = logging.getLogger(__name__)
 
@@ -32,175 +45,149 @@ def _sp500_regime_markov() -> dict:
     return analyze_regime_markov(calculate_indicators(sp500_df), "S&P 500")
 
 
-def render():
-    st.markdown("# Market Dashboard")
-    logger.debug("[home] Rendering Market Dashboard")
+def _render_snapshot(ticker: str) -> None:
+    """Key daily stats for the active ticker, one row."""
+    df = load_timeframe(ticker, "1D")
+    if df is None or len(df) < 2:
+        st.warning(f"No daily data for {ticker}. Check the symbol in the sidebar.")
+        return
+    last, prev = df.iloc[-1], df.iloc[-2]
+    chg = (last["Close"] - prev["Close"]) / prev["Close"] * 100
+    year = df.iloc[-252:]
+    lo52, hi52 = float(year["Low"].min()), float(year["High"].max())
+    pos52 = (last["Close"] - lo52) / (hi52 - lo52) * 100 if hi52 > lo52 else None
+    vol_ratio = last.get("vol_ratio")
+    atr_pct = last.get("ATR_pct")
+    rsi = last.get("RSI")
 
-    with st.spinner("Loading market data..."):
-        overview = get_market_overview()
-        regime = get_sp500_regime()
-        vix = get_vix_data()
-        sectors = get_sector_performance()
+    cols = st.columns([1.3, 1, 1.4, 1, 1, 1, 1.2])
+    cols[0].metric(ticker, f"{last['Close']:,.2f}", f"{chg:+.2f}%")
+    cols[1].metric("Prev close", f"{prev['Close']:,.2f}")
+    cols[2].metric("Day range", f"{last['Low']:,.2f} – {last['High']:,.2f}")
+    cols[3].metric("Vol vs 20d", f"{vol_ratio:.2f}x" if pd.notna(vol_ratio) else "—",
+                   help="Today's volume so far vs the 20-day average. Low early in the session is expected.")
+    cols[4].metric("ATR %", f"{atr_pct:.2f}%" if pd.notna(atr_pct) else "—", help="14-day average true range as % of price.")
+    cols[5].metric("RSI (1D)", f"{rsi:.0f}" if pd.notna(rsi) else "—")
+    cols[6].metric("52w position", f"{pos52:.0f}%" if pos52 is not None else "—",
+                   help=f"Where price sits in its 52-week range ({lo52:,.2f} – {hi52:,.2f}). 0% = low, 100% = high.")
 
-    if not overview:
-        logger.warning("[home] Market overview data came back empty")
-    else:
-        logger.debug(f"[home] Market overview loaded with {len(overview)} indices")
+
+def _render_sectors(sectors: dict) -> None:
+    st.markdown("**Sector performance**")
     if not sectors:
-        logger.debug("[home] Sector performance data came back empty")
-
-    # Regime banner
-    regime_label = regime.get("regime", "Unknown")
-    regime_colors = {
-        "Bull Market": "success",
-        "Uptrend": "success",
-        "Sideways / Choppy": "warning",
-        "Downtrend": "warning",
-        "Bear Market": "error",
-    }
-    banner_type = regime_colors.get(regime_label, "info")
-    # VIX may be unavailable; render that rather than a placeholder 20.0.
-    vix_current = vix.get("current")
-    vix_text = (
-        f"VIX: {vix_current:.1f} ({vix.get('regime') or 'N/A'})" if vix_current is not None
-        else "VIX: unavailable"
+        st.info("Sector data unavailable.")
+        return
+    rows = sorted(sectors.items(), key=lambda kv: kv[1]["1m_pct"])
+    names = [f"{s} ({d['etf']})" for s, d in rows]
+    m1 = [d["1m_pct"] for _, d in rows]
+    m3 = [d["3m_pct"] for _, d in rows]
+    fig = go.Figure()
+    fig.add_trace(go.Bar(y=names, x=m3, orientation="h", name="3M",
+                         marker_color=["rgba(34,197,94,0.35)" if r > 0 else "rgba(239,68,68,0.35)" for r in m3],
+                         hovertemplate="3M %{x:+.1f}%<extra></extra>"))
+    fig.add_trace(go.Bar(y=names, x=m1, orientation="h", name="1M",
+                         marker_color=[BULL if r > 0 else BEAR for r in m1],
+                         hovertemplate="1M %{x:+.1f}%<extra></extra>"))
+    fig.update_layout(
+        template=plotly_template(st.context.theme.type), barmode="group", height=360,
+        margin=dict(l=0, r=8, t=4, b=0), legend=dict(orientation="h", y=1.04, x=0),
+        xaxis=dict(ticksuffix="%"), bargap=0.25,
     )
-    banner_body = (
-        f"Market Regime: **{regime_label}** | S&P 500 "
-        f"{regime.get('pct_from_200ma', 0):+.1f}% vs 200MA | {vix_text}"
-    )
-    if banner_type == "success":
-        st.success(f"🟢 {banner_body}")
-    elif banner_type == "warning":
-        st.warning(f"🟡 {banner_body}")
-    elif banner_type == "error":
-        st.error(f"🔴 {banner_body}")
-    else:
-        # Previously rendered nothing at all when the regime was Unknown, so a
-        # failed regime fetch made the banner silently vanish.
-        st.info(f"⚪ {banner_body}")
+    st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
 
-    # ── Index Cards ───────────────────────────────────────────────────────
-    st.markdown("---")
-    cols = st.columns(len(overview) + 1)
-    for i, (name, data) in enumerate(overview.items()):
-        change = data.get("change_pct", 0)
-        cols[i].metric(name, f"{data['price']:,.0f}", f"{change:+.2f}%")
 
-    vix_week_ago = vix.get("week_ago")
-    if vix_current is None:
-        cols[-1].metric("VIX", "—", help="Fetch failed — no value available.")
-    elif vix_week_ago is None:
-        cols[-1].metric("VIX", f"{vix_current:.2f}")
-    else:
-        cols[-1].metric("VIX", f"{vix_current:.2f}", f"{vix_current - vix_week_ago:+.2f}")
-
-    # ── Regime Markov ─────────────────────────────────────────────────────
-    # Reuses the same Markov model Trading Desk runs per-ticker, applied to the
-    # S&P 500 — a probabilistic second opinion on the trend-following regime
-    # banner above, not a replacement for it.
-    st.markdown("---")
-    st.subheader("Market Regime (Markov)")
+def _render_regime() -> None:
+    st.markdown("**S&P 500 regime (Markov)**")
     with st.spinner("Fitting regime model..."):
         regime_markov = _sp500_regime_markov()
-
     if not regime_markov["available"]:
         logger.debug(f"[home] Regime Markov unavailable: {regime_markov['reason']}")
         st.info(regime_markov["reason"])
-    else:
-        st.caption("S&P 500 trend history, discretized into Bear/Neutral/Bull and fit to a first-order transition matrix — a probabilistic read, not a rule-based one.")
-        rm1, rm2, rm3 = st.columns(3)
-        rm1.metric("Current State", regime_markov["current_state"])
-        rm2.metric("Bull − Bear Signal", f"{regime_markov['signal']:+.2f}")
-        rm3.metric("Confidence", f"{regime_markov['confidence'] * 100:.0f}%", help="Scales with how many times the current state has occurred historically (30+ = full confidence).")
-        persist = regime_markov["persistence"]
-        st.caption(
-            f"Persistence — Bear: {persist['Bear'] * 100:.0f}% | Neutral: {persist['Neutral'] * 100:.0f}% | Bull: {persist['Bull'] * 100:.0f}% "
-            f"(probability each regime repeats itself the next day, from {regime_markov['n_bars']} days of history)."
-        )
+        return
+    rm1, rm2, rm3 = st.columns(3)
+    rm1.metric("State", regime_markov["current_state"])
+    rm2.metric("Bull − Bear", f"{regime_markov['signal']:+.2f}")
+    rm3.metric("Confidence", f"{regime_markov['confidence'] * 100:.0f}%",
+               help="Scales with how many times the current state has occurred historically (30+ = full confidence).")
+    persist = regime_markov["persistence"]
+    st.caption(
+        f"Chance each regime repeats the next day: Bear {persist['Bear'] * 100:.0f}% · "
+        f"Neutral {persist['Neutral'] * 100:.0f}% · Bull {persist['Bull'] * 100:.0f}% "
+        f"({regime_markov['n_bars']} days of history). A probabilistic second opinion on the regime in the tape."
+    )
 
-    # ── Sector Performance ────────────────────────────────────────────────
-    if sectors:
-        st.markdown("---")
-        st.subheader("Sector Performance")
-        import plotly.graph_objects as go
 
-        sector_names = list(sectors.keys())
-        m1_returns = [sectors[s]["1m_pct"] for s in sector_names]
-        m3_returns = [sectors[s]["3m_pct"] for s in sector_names]
-
-        col_chart, col_table = st.columns([3, 2])
-        with col_chart:
-            fig = go.Figure()
-            fig.add_trace(go.Bar(
-                x=sector_names, y=m1_returns, name="1 Month",
-                marker_color=["#26a69a" if r > 0 else "#ef5350" for r in m1_returns],
-            ))
-            fig.add_trace(go.Bar(
-                x=sector_names, y=m3_returns, name="3 Month",
-                marker_color=["rgba(38,166,154,0.4)" if r > 0 else "rgba(239,83,80,0.4)" for r in m3_returns],
-            ))
-            fig.update_layout(
-                template="plotly_dark" if st.context.theme.type == "dark" else "plotly_white",
-                height=300, barmode="group",
-                margin=dict(l=0, r=0, t=10, b=0),
-                legend=dict(orientation="h", y=1.02),
-            )
-            st.plotly_chart(fig, width="stretch")
-
-        with col_table:
-            sector_df = pd.DataFrame([
-                {"Sector": s, "1M %": f"{d['1m_pct']:+.1f}%", "3M %": f"{d['3m_pct']:+.1f}%", "ETF": d["etf"]}
-                for s, d in sectors.items()
-            ])
-            sector_df = sector_df.sort_values("1M %", ascending=False)
-            st.dataframe(sector_df, hide_index=True, width="stretch")
-
-    # ── Quick Portfolio Summary ───────────────────────────────────────────
+def _render_positions() -> None:
     from portfolio.journal import get_open_positions
-    open_positions = get_open_positions()
-    if open_positions:
-        logger.debug(f"[home] {len(open_positions)} open positions loaded for summary")
-        st.markdown("---")
-        st.subheader(f"Open Positions ({len(open_positions)})")
-        rows = []
-        for p in open_positions[:5]:
-            from data.price_data import get_current_price
-            curr = get_current_price(p["ticker"])
-            pnl = ((curr - p["entry_price"]) / p["entry_price"] * 100) if curr else None
-            rows.append({
-                "Ticker": p["ticker"],
-                "Entry": f"${p['entry_price']:.2f}",
-                "Current": f"${curr:.2f}" if curr else "—",
-                "P&L": f"{pnl:+.1f}%" if pnl is not None else "—",
-            })
-        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
-        if len(open_positions) > 5:
-            st.caption(f"+ {len(open_positions) - 5} more logged.")
-    else:
-        logger.debug("[home] No open positions to display")
-        st.markdown("---")
-        st.info("No open positions yet.")
+    from data.price_data import get_current_price
 
-    # ── Recent Activity ────────────────────────────────────────────────────
+    open_positions = get_open_positions()
+    st.markdown(f"**Open positions ({len(open_positions)})**")
+    if not open_positions:
+        st.caption("No open positions.")
+        return
+    rows = []
+    for p in open_positions[:6]:
+        curr = get_current_price(p["ticker"])
+        pnl = ((curr - p["entry_price"]) / p["entry_price"] * 100) if curr else None
+        rows.append({"Ticker": p["ticker"], "Entry": p["entry_price"], "Last": curr, "P&L %": pnl})
+    st.dataframe(
+        pd.DataFrame(rows), hide_index=True, width="stretch",
+        column_config={
+            "Entry": st.column_config.NumberColumn(format="%.2f"),
+            "Last": st.column_config.NumberColumn(format="%.2f"),
+            "P&L %": st.column_config.NumberColumn(format="%+.1f%%"),
+        },
+    )
+    if len(open_positions) > 6:
+        st.caption(f"+ {len(open_positions) - 6} more in Options Log.")
+
+
+def _render_activity() -> None:
     from portfolio.activity_log import get_recent_activity
 
-    recent = get_recent_activity(limit=8)
-    if recent:
-        logger.debug(f"[home] {len(recent)} recent activity rows loaded")
-        st.markdown("---")
-        st.subheader("Recent Activity")
-        st.caption("What you've been looking at across Trading Desk and Strategy Lab — a pulse on the week, not a to-do list.")
-        rows = [{
-            "Time": pd.Timestamp(a["logged_at"]).strftime("%m/%d %I:%M %p ET"),
-            "Ticker": a["ticker"],
-            "Event": EVENT_LABELS.get(a["event_type"], a["event_type"]),
-        } for a in recent]
-        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    st.markdown("**Recent activity**")
+    recent = get_recent_activity(limit=10)
+    if not recent:
+        st.caption("Nothing logged yet. Analyze a ticker on Trading Desk to start the feed.")
+        return
+    rows = [{
+        "Time": pd.Timestamp(a["logged_at"]).strftime("%m/%d %I:%M %p"),
+        "Ticker": a["ticker"],
+        "Event": EVENT_LABELS.get(a["event_type"], a["event_type"]),
+    } for a in recent]
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
 
-    # ── Footer ────────────────────────────────────────────────────────────
-    st.markdown("---")
-    st.caption("Aether • Data from yfinance • AI by Claude • For personal use only. Not financial advice.")
+
+def render():
+    ticker = active_ticker()
+    logger.debug(f"[home] Rendering Command Center for {ticker}")
+
+    head, refresh = st.columns([5, 1.2], vertical_alignment="bottom")
+    with head:
+        page_header("Command Center", "Market tape · multi-timeframe charts · book")
+    auto = refresh.toggle("Live charts (60s)", value=False, key="cc_auto_refresh",
+                          help="Refresh only the chart grid every 60 seconds. The rest of the page stays put.")
+
+    with st.spinner("Loading market data..."):
+        render_market_tape()
+        _render_snapshot(ticker)
+
+    render_chart_grid(ticker, key_prefix="cc", default_layout=4, auto_refresh=auto)
+
+    st.divider()
+    with st.spinner("Loading sectors..."):
+        sectors = get_sector_performance()
+    c_sect, c_mid, c_act = st.columns([1.4, 1.2, 1], gap="medium")
+    with c_sect:
+        _render_sectors(sectors)
+    with c_mid:
+        _render_regime()
+        _render_positions()
+    with c_act:
+        _render_activity()
+
+    st.caption("Aether · Data from yfinance · For personal use only. Not financial advice.")
 
 
 render()

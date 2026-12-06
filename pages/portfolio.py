@@ -23,6 +23,8 @@ from datetime import datetime, timedelta
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from ui.shell import page_header
+
 from portfolio.option_fills import add_fill, get_fills, remove_fill, update_fill
 from portfolio.round_trips import compute_round_trips
 from portfolio.activity_log import get_activity_in_window, EVENT_LABELS
@@ -32,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 
 def render():
-    st.title("Options Log")
+    page_header("Options Log", "Fills, round trips, and what actually made money")
     st.caption("Log each fill as your broker reports it (one row per buy or sell) — round trips, P&L, and pattern analytics are computed automatically.")
 
     fills = get_fills()

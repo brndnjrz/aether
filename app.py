@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 st.set_page_config(
     page_title="Aether",
-    page_icon="📈",
+    page_icon="◆",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -85,34 +85,47 @@ st.markdown("""
     --aeth-transition: 150ms ease;
 }
 
+/* ---- 3.0 Layout density ---- */
+.block-container {
+    padding-top: 3.25rem;
+    padding-bottom: 2rem;
+    max-width: 100%;
+}
+[data-testid="stVerticalBlock"] { gap: 0.6rem; }
+hr { margin: 0.75rem 0 !important; }
+
+/* Numbers line up in columns everywhere (prices, P&L, percentages). */
+[data-testid="stMetricValue"], [data-testid="stDataFrame"], .aeth-tape, .aeth-pane-head {
+    font-variant-numeric: tabular-nums;
+}
+
 /* ---- 3.1 Metric / stat card ---- */
 div[data-testid="metric-container"],
 div[data-testid="stMetric"] {
     background-color: var(--aeth-surface);
     border: 1px solid var(--aeth-border);
-    border-radius: var(--aeth-radius-md);
-    padding: var(--aeth-space-3) var(--aeth-space-4);
-    box-shadow: var(--aeth-shadow-sm);
-    transition: border-color var(--aeth-transition), box-shadow var(--aeth-transition);
+    border-radius: var(--aeth-radius-sm);
+    padding: var(--aeth-space-2) var(--aeth-space-3);
+    transition: border-color var(--aeth-transition);
 }
 
 div[data-testid="metric-container"]:hover,
 div[data-testid="stMetric"]:hover {
     border-color: var(--aeth-border-strong);
-    box-shadow: var(--aeth-shadow-md);
 }
 
 /* Streamlit's own metric label/value typography, restated for hierarchy */
 div[data-testid="stMetricLabel"] {
-    font-size: 0.8rem;
-    font-weight: 500;
+    font-size: 0.72rem;
+    font-weight: 600;
     color: var(--aeth-text-muted);
-    letter-spacing: 0.01em;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
 }
 
 div[data-testid="stMetricValue"] {
-    font-size: 1.5rem;
-    font-weight: 700;
+    font-size: 1.3rem;
+    font-weight: 650;
 }
 
 /* ---- 3.2 Signal card (bull / bear / neutral) ---- */
@@ -245,42 +258,145 @@ h3 { font-size: 1.125rem; font-weight: 600; }
 [data-testid="stCaptionContainer"] {
     color: var(--aeth-text-muted);
 }
+
+/* ---- 5. Shell: brand, page header, section labels ---- */
+.aeth-brand {
+    font-weight: 800;
+    letter-spacing: 0.18em;
+    font-size: 1.05rem;
+    margin: -0.5rem 0 0.75rem 0;
+}
+.aeth-brand span {
+    display: block;
+    font-weight: 500;
+    letter-spacing: 0.08em;
+    font-size: 0.7rem;
+    color: var(--aeth-text-muted);
+    text-transform: uppercase;
+}
+.aeth-section-label {
+    font-size: 0.7rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--aeth-text-muted);
+    margin: 0.25rem 0 0 0;
+    line-height: 1.4;
+}
+.aeth-page-head {
+    display: flex;
+    align-items: baseline;
+    gap: 0.75rem;
+    margin: 0 0 0.25rem 0;
+}
+.aeth-page-head h1 {
+    font-size: 1.35rem !important;
+    padding: 0 !important;
+    margin: 0 !important;
+}
+.aeth-page-sub { color: var(--aeth-text-muted); font-size: 0.85rem; }
+
+/* ---- 6. Market tape ---- */
+.aeth-tape {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.35rem 1.4rem;
+    background: var(--aeth-surface);
+    border: 1px solid var(--aeth-border);
+    border-radius: var(--aeth-radius-sm);
+    padding: 0.45rem 0.9rem;
+    font-size: 0.82rem;
+    margin-bottom: 0.4rem;
+}
+.aeth-tape__item { display: inline-flex; gap: 0.45rem; align-items: baseline; white-space: nowrap; }
+.aeth-tape .lbl { color: var(--aeth-text-muted); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; }
+.aeth-tape .val { font-weight: 650; }
+.aeth-tape .chg { color: var(--aeth-text-muted); font-size: 0.78rem; }
+.aeth-tape .up, .aeth-pane-head .up, .aeth-align .up { color: var(--aeth-bull); }
+.aeth-tape .down, .aeth-pane-head .down, .aeth-align .down { color: var(--aeth-bear); }
+.aeth-tape__state {
+    font-size: 0.7rem;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    padding: 0.1rem 0.5rem;
+    border-radius: var(--aeth-radius-pill);
+    border: 1px solid var(--aeth-border-strong);
+}
+.aeth-tape__state.open   { color: var(--aeth-bull); border-color: var(--aeth-bull-border); background: var(--aeth-bull-bg); }
+.aeth-tape__state.pre    { color: var(--aeth-warn); border-color: var(--aeth-warn-border); background: var(--aeth-warn-bg); }
+.aeth-tape__state.closed { color: var(--aeth-text-muted); }
+
+/* ---- 7. Chart grid ---- */
+.aeth-pane-head {
+    display: flex;
+    align-items: baseline;
+    gap: 0.6rem;
+    font-size: 0.85rem;
+    line-height: 1.6;
+    padding: 0.1rem 0 0.15rem 0;
+}
+.aeth-pane-head .tf {
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    padding: 0 0.4rem;
+    border-radius: 4px;
+    background: var(--aeth-surface-raised);
+}
+.aeth-pane-head .px { font-weight: 650; }
+.aeth-pane-head .meta { color: var(--aeth-text-muted); font-size: 0.78rem; margin-left: auto; }
+.aeth-align {
+    display: flex;
+    gap: 0.4rem;
+    align-items: center;
+    font-size: 0.8rem;
+}
+.aeth-align .lbl {
+    color: var(--aeth-text-muted);
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    margin-right: 0.35rem;
+}
+.aeth-align__cell {
+    display: inline-flex;
+    gap: 0.35rem;
+    padding: 0.1rem 0.55rem;
+    border: 1px solid var(--aeth-border);
+    border-radius: var(--aeth-radius-pill);
+    background: var(--aeth-surface);
+}
+.aeth-align__cell .tf { font-weight: 700; }
+
+/* ---- 8. Panels and controls ---- */
+[data-testid="stVerticalBlockBorderWrapper"] { border-radius: var(--aeth-radius-sm); }
+[data-testid="stExpander"] details { border-radius: var(--aeth-radius-sm); }
+[data-testid="stTabs"] button[role="tab"] { font-size: 0.85rem; padding: 0.35rem 0.75rem; }
+[data-testid="stSidebar"] [data-testid="stVerticalBlock"] { gap: 0.5rem; }
 </style>
 """, unsafe_allow_html=True)
 
-with st.sidebar:
-    st.markdown("# 📈 Aether")
-    st.markdown("*Premium analysis. Real data. No mocks.*")
-    st.markdown("---")
+from ui.theme import apply_plotly_theme
+from ui.shell import render_sidebar, sync_active_ticker
 
-    quick_ticker = st.text_input("Quick Lookup", placeholder="Enter ticker...")
-    if quick_ticker:
-        quick_ticker = quick_ticker.upper().strip()
-        if st.session_state.get("quick_lookup_ticker") != quick_ticker:
-            logger.info(f"Quick Lookup ticker set to {quick_ticker}")
-        st.session_state["quick_lookup_ticker"] = quick_ticker
-        st.page_link("pages/research.py", label=f"Research {quick_ticker} →")
+# Every existing chart passes template="plotly_dark"/"plotly_white"; restyling
+# those two templates once gives all of them the new look.
+apply_plotly_theme()
 
-    from ai.client import active_provider
-    provider_label = active_provider()
-    if "None" in provider_label:
-        logger.warning(f"AI provider check: {provider_label} — no provider configured")
-        st.warning("⚠️ No AI provider — start Ollama or add ANTHROPIC_API_KEY")
-    elif "no key" in provider_label:
-        logger.warning(f"AI provider check: {provider_label} — AI_PROVIDER set to claude but no key configured")
-        st.warning("⚠️ AI_PROVIDER=claude but no key set")
-    else:
-        logger.info(f"AI provider check: {provider_label} — active and available")
-        st.success(f"🤖 AI: {provider_label}")
+# One ticker for the whole app. Must run before any widget that shares a key
+# with it renders (the sidebar box and every section's ticker box).
+sync_active_ticker()
+render_sidebar()
 
-    st.markdown("---")
-
-pg = st.navigation([
-    st.Page("pages/home.py", title="Dashboard", icon="📈", default=True),
-    st.Page("pages/research.py", title="Research", icon="🔍"),
-    st.Page("pages/portfolio.py", title="Options Log", icon="📝"),
-    st.Page("pages/trading.py", title="Trading Desk", icon="🎯"),
-    st.Page("pages/strategy_lab.py", title="Strategy Lab", icon="🧭"),
-    st.Page("pages/model_lab.py", title="Model Lab", icon="🧪"),
-])
+pg = st.navigation(
+    [
+        st.Page("pages/home.py", title="Command Center", icon=":material/monitoring:", default=True),
+        st.Page("pages/trading.py", title="Trading Desk", icon=":material/candlestick_chart:"),
+        st.Page("pages/research.py", title="Research", icon=":material/query_stats:"),
+        st.Page("pages/strategy_lab.py", title="Strategy Lab", icon=":material/science:"),
+        st.Page("pages/model_lab.py", title="Model Lab", icon=":material/model_training:"),
+        st.Page("pages/portfolio.py", title="Options Log", icon=":material/receipt_long:"),
+    ],
+    position="top",
+)
 pg.run()

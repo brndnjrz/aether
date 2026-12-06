@@ -21,6 +21,7 @@ from ai.stock_brief import generate_stock_brief, generate_thesis_prompt, format_
 from ai.client import ai_available
 from config.tz import now_et
 from config.settings import IVR_HIGH, IVR_LOW, PRICE_CACHE_TTL
+from ui.shell import page_header
 
 logger = logging.getLogger(__name__)
 
@@ -52,19 +53,18 @@ except Exception:
 
 
 def render():
-    st.title("Stock Research")
-    st.caption("Workflow: Business → Financials → Technicals → AI Brief")
-
     if "quick_lookup_ticker" in st.session_state:
         st.session_state["research_ticker_input"] = st.session_state.pop("quick_lookup_ticker")
 
-    col_input, col_period = st.columns([3, 1])
-    with col_input:
+    c_head, c_input, c_period = st.columns([4, 1.2, 0.8], vertical_alignment="bottom")
+    with c_head:
+        page_header("Research", "Business · financials · technicals · options · news · AI brief, on one page")
+    with c_input:
         ticker = st.text_input(
             "Ticker", value="SPY", placeholder="e.g. AAPL, NVDA, MSFT",
             key="research_ticker_input",
         ).upper().strip()
-    with col_period:
+    with c_period:
         period = st.selectbox("Period", ["1y", "2y", "6mo", "3mo"], index=0)
 
     if not ticker:
@@ -96,16 +96,47 @@ def render():
     mkt_cap = info.get("marketCap")
     cap_str = f"${mkt_cap/1e12:.2f}T" if mkt_cap and mkt_cap > 1e12 else (f"${mkt_cap/1e9:.1f}B" if mkt_cap else "")
 
-    st.markdown(f"## {name} ({ticker})")
+    st.markdown(f"#### {name} ({ticker})")
     hcol1, hcol2, hcol3, hcol4 = st.columns(4)
     hcol1.metric("Price", f"${current_price:.2f}", f"{price_change_pct:+.2f}%")
     hcol2.metric("Market Cap", cap_str or "N/A")
     hcol3.metric("Sector", sector or "N/A")
     hcol4.metric("Market Regime", regime.get("market_regime", "N/A"))
 
-    # ── Scorecard ─────────────────────────────────────────────────────────
-    st.markdown("---")
-    st.subheader("Fundamental Scorecard")
+    # ── Chart + signal rail ───────────────────────────────────────────────
+    # Everything that used to sit behind five tabs is on the page now. st.tabs
+    # already ran every tab's body on each rerun, so this fetches nothing new.
+    c_chart, c_rail = st.columns([2.4, 1], gap="medium")
+    with c_chart, st.container(border=True):
+        sr = detect_support_resistance(df)
+        trendlines = detect_recent_trendlines(df)
+        swings = detect_swing_points(df)
+        _render_price_chart(df, ticker, sr, trendlines, swings)
+        _render_indicator_panel(df, signals, regime)
+    with c_rail:
+        with st.container(border=True):
+            _render_scorecard(ticker, fund_report)
+        if _ML_AVAILABLE:
+            with st.container(border=True):
+                _render_ml_signal(ticker, period, df)
+
+    # ── Detail panels ─────────────────────────────────────────────────────
+    c_fund, c_opt = st.columns(2, gap="medium")
+    with c_fund, st.container(border=True):
+        st.markdown("**Fundamentals**")
+        _render_fundamentals(fund_report, df, ticker)
+    with c_opt, st.container(border=True):
+        _render_options_tab(ticker, current_price, regime)
+
+    c_news, c_ai = st.columns(2, gap="medium")
+    with c_news, st.container(border=True):
+        _render_news_tab(ticker, info)
+    with c_ai, st.container(border=True):
+        _render_ai_brief(ticker, fund_report, signals, regime)
+
+
+def _render_scorecard(ticker: str, fund_report: dict):
+    st.markdown("**Fundamental scorecard**")
 
     if fund_report.get("error"):
         logger.warning(f"[research] Scorecard: no fundamental data for {ticker} — {fund_report['error']}")
@@ -115,138 +146,95 @@ def render():
             "revenue, margin, or earnings data to score. Try an individual stock ticker "
             "(e.g. AAPL, MSFT) to see this section populated."
         )
-    else:
-        sc1, sc2, sc3, sc4 = st.columns(4)
-        q = fund_report.get("quality", {}).get("score", 0)
-        v = fund_report.get("value", {}).get("score", 0)
-        g = fund_report.get("growth", {}).get("score", 0)
-        comp = fund_report.get("composite_score", 0)
-        verdict = fund_report.get("verdict", "")
+        return
 
-        def score_color(s):
-            if s >= 70: return "🟢"
-            if s >= 50: return "🟡"
-            if s >= 35: return "🟠"
-            return "🔴"
+    q = fund_report.get("quality", {}).get("score", 0)
+    v = fund_report.get("value", {}).get("score", 0)
+    g = fund_report.get("growth", {}).get("score", 0)
+    comp = fund_report.get("composite_score", 0)
+    verdict = fund_report.get("verdict", "")
 
-        sc1.metric(f"{score_color(q)} Quality", f"{q}/100")
-        sc2.metric(f"{score_color(v)} Value", f"{v}/100")
-        sc3.metric(f"{score_color(g)} Growth", f"{g}/100")
-        sc4.metric(f"{'🟢' if comp >= 60 else '🟡' if comp >= 40 else '🔴'} Composite", f"{comp}/100 — {verdict}")
-        st.caption(
-            "Quality = profitability & returns on capital. Value = price relative to "
-            "earnings/cash flow. Growth = revenue & earnings trajectory. These are built "
-            "from quarterly financial filings, so day to day they'll barely move — expect "
-            "a visible change only after earnings, not every session."
-        )
+    def score_color(s):
+        if s >= 70: return "🟢"
+        if s >= 50: return "🟡"
+        if s >= 35: return "🟠"
+        return "🔴"
 
-        # Red flags
-        flags = fund_report.get("red_flags", [])
-        if flags:
-            with st.expander(f"⚠️ {len(flags)} Red Flag(s) Detected", expanded=True):
-                for flag in flags:
-                    color = "🔴" if flag["severity"] == "danger" else "🟡"
-                    st.markdown(f"{color} **{flag['flag']}** — {flag['detail']}")
-
-    # ── ML Direction Signal ───────────────────────────────────────────────────
-    if _ML_AVAILABLE:
-        ml_cache_key = f"ml_signal_{ticker}_{period}_{now_et().date().isoformat()}"
-        if ml_cache_key not in st.session_state:
-            with st.spinner("Running ML direction model..."):
-                try:
-                    # persist=False: this is a page-load convenience signal
-                    # nobody asked for, and predict() defaults to appending to
-                    # the live prediction log that Model Lab, the retrain
-                    # triggers, and the horizon scoreboard all read as the
-                    # record of decisions actually taken.
-                    ml_result = ml_predict(ticker, df, persist=False)
-                    logger.debug(f"[research] ML direction signal computed for {ticker}: {ml_result.get('direction')}")
-                    st.session_state[ml_cache_key] = ml_result
-                except Exception as _ml_exc:
-                    logger.warning(f"[research] ML direction signal failed for {ticker}: {_ml_exc}")
-                    st.session_state[ml_cache_key] = {"error": str(_ml_exc)}
-
-        ml_result = st.session_state.get(ml_cache_key, {})
-
-        st.markdown("---")
-        st.subheader(f"ML Direction Signal ({ml_result.get('horizon_days') or 5}-Day Forecast)")
-        ml_cols = st.columns(4)
-
-        if ml_result and not ml_result.get("error"):
-            sig = ml_result.get("direction", "neutral").upper()
-            prob = ml_result.get("probability", 0.50)
-            conf = ml_result.get("confidence", "low").capitalize()
-            acc = ml_result.get("model_accuracy") or 0.0
-            exp_move = ml_result.get("expected_move_pct")
-
-            sig_icon = "🟢" if sig == "BULLISH" else ("🔴" if sig == "BEARISH" else "⚪")
-
-            ml_cols[0].metric(
-                f"{sig_icon} ML Signal",
-                sig,
-                f"Confidence: {conf}",
-            )
-            ml_cols[1].metric(
-                "Bull Probability",
-                f"{prob * 100:.0f}%",
-                "Neutral zone: 45–55%",
-            )
-            ml_cols[2].metric(
-                "Model Accuracy",
-                f"{acc * 100:.1f}%" if acc else "N/A",
-                "Walk-forward validation",
-            )
-            ml_cols[3].metric(
-                "Expected Move",
-                f"{exp_move:+.2f}%" if exp_move is not None else "N/A",
-                "Median historical (similar setups)",
-            )
-
-            if ml_result.get("top_features"):
-                with st.expander("Top Feature Drivers", expanded=False):
-                    feat_items = sorted(
-                        ml_result["top_features"].items(), key=lambda x: x[1], reverse=True
-                    )
-                    for feat_name, importance in feat_items[:5]:
-                        bar = "█" * int(importance * 100) + "░" * (10 - int(importance * 100))
-                        st.write(f"`{bar}` **{feat_name}**: {importance:.3f}")
-
-            if not ml_result.get("last_trained"):
-                st.caption("Model trained this session.")
-            else:
-                st.caption(f"Model trained: {ml_result['last_trained'][:10]}")
-
-        elif ml_result.get("error"):
-            ml_cols[0].warning(f"ML signal unavailable: {ml_result['error'][:80]}")
-        else:
-            ml_cols[0].info("ML model loading...")
-
-    # ── Price Chart ───────────────────────────────────────────────────────
-    st.markdown("---")
-    st.subheader("Price & Technical Analysis")
-
-    ind_tab, fund_tab, options_tab, news_tab, ai_tab = st.tabs(
-        ["📈 Chart & Technicals", "📊 Fundamentals", "🎯 Options", "📰 News & Sentiment", "🤖 AI Brief"]
+    st.metric(f"{'🟢' if comp >= 60 else '🟡' if comp >= 40 else '🔴'} Composite", f"{comp}/100", verdict, delta_color="off")
+    sc1, sc2, sc3 = st.columns(3)
+    sc1.metric(f"{score_color(q)} Quality", f"{q}")
+    sc2.metric(f"{score_color(v)} Value", f"{v}")
+    sc3.metric(f"{score_color(g)} Growth", f"{g}")
+    st.caption(
+        "Quality = profitability & returns on capital. Value = price relative to "
+        "earnings/cash flow. Growth = revenue & earnings trajectory. Built from quarterly "
+        "filings, so expect a visible change only after earnings, not every session."
     )
 
-    with ind_tab:
-        sr = detect_support_resistance(df)
-        trendlines = detect_recent_trendlines(df)
-        swings = detect_swing_points(df)
-        _render_price_chart(df, ticker, sr, trendlines, swings)
-        _render_indicator_panel(df, signals, regime)
+    flags = fund_report.get("red_flags", [])
+    if flags:
+        with st.expander(f"⚠️ {len(flags)} Red Flag(s) Detected", expanded=True):
+            for flag in flags:
+                color = "🔴" if flag["severity"] == "danger" else "🟡"
+                st.markdown(f"{color} **{flag['flag']}** — {flag['detail']}")
 
-    with fund_tab:
-        _render_fundamentals(fund_report, df, ticker)
 
-    with options_tab:
-        _render_options_tab(ticker, current_price, regime)
+def _render_ml_signal(ticker: str, period: str, df: pd.DataFrame):
+    ml_cache_key = f"ml_signal_{ticker}_{period}_{now_et().date().isoformat()}"
+    if ml_cache_key not in st.session_state:
+        with st.spinner("Running ML direction model..."):
+            try:
+                # persist=False: this is a page-load convenience signal
+                # nobody asked for, and predict() defaults to appending to
+                # the live prediction log that Model Lab, the retrain
+                # triggers, and the horizon scoreboard all read as the
+                # record of decisions actually taken.
+                ml_result = ml_predict(ticker, df, persist=False)
+                logger.debug(f"[research] ML direction signal computed for {ticker}: {ml_result.get('direction')}")
+                st.session_state[ml_cache_key] = ml_result
+            except Exception as _ml_exc:
+                logger.warning(f"[research] ML direction signal failed for {ticker}: {_ml_exc}")
+                st.session_state[ml_cache_key] = {"error": str(_ml_exc)}
 
-    with news_tab:
-        _render_news_tab(ticker, info)
+    ml_result = st.session_state.get(ml_cache_key, {})
 
-    with ai_tab:
-        _render_ai_brief(ticker, fund_report, signals, regime)
+    st.markdown(f"**ML direction signal** · {ml_result.get('horizon_days') or 5}-day forecast")
+
+    if ml_result and not ml_result.get("error"):
+        sig = ml_result.get("direction", "neutral").upper()
+        prob = ml_result.get("probability", 0.50)
+        conf = ml_result.get("confidence", "low").capitalize()
+        acc = ml_result.get("model_accuracy") or 0.0
+        exp_move = ml_result.get("expected_move_pct")
+
+        sig_icon = "🟢" if sig == "BULLISH" else ("🔴" if sig == "BEARISH" else "⚪")
+
+        r1a, r1b = st.columns(2)
+        r2a, r2b = st.columns(2)
+        r1a.metric(f"{sig_icon} Signal", sig, f"Confidence: {conf}", delta_color="off")
+        r1b.metric("Bull Probability", f"{prob * 100:.0f}%", "Neutral zone: 45–55%", delta_color="off")
+        r2a.metric("Model Accuracy", f"{acc * 100:.1f}%" if acc else "N/A", "Walk-forward", delta_color="off")
+        r2b.metric("Expected Move", f"{exp_move:+.2f}%" if exp_move is not None else "N/A",
+                   "Similar setups (median)", delta_color="off")
+
+        if ml_result.get("top_features"):
+            with st.expander("Top Feature Drivers", expanded=False):
+                feat_items = sorted(
+                    ml_result["top_features"].items(), key=lambda x: x[1], reverse=True
+                )
+                for feat_name, importance in feat_items[:5]:
+                    bar = "█" * int(importance * 100) + "░" * (10 - int(importance * 100))
+                    st.write(f"`{bar}` **{feat_name}**: {importance:.3f}")
+
+        if not ml_result.get("last_trained"):
+            st.caption("Model trained this session.")
+        else:
+            st.caption(f"Model trained: {ml_result['last_trained'][:10]}")
+
+    elif ml_result.get("error"):
+        st.warning(f"ML signal unavailable: {ml_result['error'][:80]}")
+    else:
+        st.info("ML model loading...")
 
 
 def _render_price_chart(df: pd.DataFrame, ticker: str, sr: dict, trendlines: Optional[dict] = None, swings: Optional[list] = None):
@@ -322,14 +310,16 @@ def _render_price_chart(df: pd.DataFrame, ticker: str, sr: dict, trendlines: Opt
         fig.add_hline(y=50, line_dash="dot", line_color="gray", row=3, col=1)
 
     fig.update_layout(
-        height=700,
+        height=620,
         template="plotly_dark" if st.context.theme.type == "dark" else "plotly_white",
         xaxis_rangeslider_visible=False,
         margin=dict(l=0, r=0, t=10, b=0),
         legend=dict(orientation="h", y=1.02),
     )
     fig.update_yaxes(title_text="RSI", row=3, col=1)
-    st.plotly_chart(fig, width="stretch")
+    fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
+    fig.update_yaxes(side="right")
+    st.plotly_chart(fig, width="stretch", config={"scrollZoom": True, "displaylogo": False})
 
 
 def _render_indicator_panel(df: pd.DataFrame, signals: dict, regime: dict):
@@ -387,7 +377,7 @@ def _render_fundamentals(report: dict, df: pd.DataFrame, ticker: str = ""):
         return
 
     st.caption(
-        "The raw numbers behind the Fundamental Scorecard above, plus the points breakdown "
+        "The raw numbers behind the Fundamental Scorecard, plus the points breakdown "
         "for each score — use this when you want to see *why* a score is what it is, not just the number."
     )
 
@@ -441,7 +431,7 @@ def _render_fundamentals(report: dict, df: pd.DataFrame, ticker: str = ""):
 
 
 def _render_options_tab(ticker: str, price: float, regime: dict):
-    st.subheader(f"Options Analysis — {ticker}")
+    st.markdown(f"**Options — {ticker}**")
     st.caption(
         "**How to read this:** IV Rank tells you whether options are currently expensive or "
         "cheap relative to the past year — above 60 means expensive (favor selling premium), "
@@ -519,7 +509,7 @@ def _render_options_tab(ticker: str, price: float, regime: dict):
 
 
 def _render_news_tab(ticker: str, info: dict):
-    st.subheader(f"News & Sentiment — {ticker}")
+    st.markdown(f"**News & sentiment — {ticker}**")
     if not _NEWS_AVAILABLE:
         st.info("News sentiment requires the `feedparser` and `vaderSentiment` packages. Run `pip install -r requirements.txt`.")
         return
@@ -558,7 +548,7 @@ def _render_news_tab(ticker: str, info: dict):
 
 
 def _render_ai_brief(ticker: str, fund_report: dict, signals: dict, regime: dict):
-    st.subheader(f"AI Investment Brief — {ticker}")
+    st.markdown(f"**AI investment brief — {ticker}**")
     if not ai_available():
         st.info("Add ANTHROPIC_API_KEY to .env, or run Ollama locally, to enable AI features")
         st.code("ANTHROPIC_API_KEY=sk-ant-...")

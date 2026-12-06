@@ -30,6 +30,8 @@ import streamlit as st
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from ui.shell import page_header
+
 from analysis.ml_prediction import (
     _xgb_path as _daily_xgb_path, _rf_path as _daily_rf_path,
     get_prediction_history, compare_models,
@@ -738,10 +740,9 @@ def _render_horizon_scoreboard(ticker: str):
 
 
 def render():
-    st.markdown("# Model Lab")
-    st.caption(
-        "Live prediction track record — reads what Trading Desk has already logged, "
-        "never persists a new or changed model itself."
+    page_header(
+        "Model Lab",
+        "Live prediction track record. Reads what Trading Desk logged; never persists a new or changed model",
     )
 
     with st.expander("How to read this page", expanded=False):

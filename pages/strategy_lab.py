@@ -26,6 +26,8 @@ import streamlit as st
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from ui.shell import page_header
+
 from data.price_data import get_price_history
 from analysis.indicators import calculate_indicators
 from analysis.mtf_strategy import resample_to_4h, evaluate_setup, backtest_setup
@@ -834,8 +836,7 @@ def _render_orbc(ticker: str):
 
 
 def render():
-    st.markdown("# Strategy Lab")
-    st.caption("Two intraday strategies, each with a live scanner and a mechanical backtest.")
+    page_header("Strategy Lab", "Intraday strategies, each with a live scanner and a mechanical backtest")
 
     ticker = st.text_input("Ticker", value=st.session_state.get("quick_lookup_ticker", "SPY")).upper().strip()
     if not ticker:
