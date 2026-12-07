@@ -625,3 +625,39 @@ def test_invalid_volume_baseline_is_rejected():
         ORBCConfig(volume_baseline="vwap")
     with pytest.raises(ValueError):
         ORBCConfig(volume_lookback_sessions=3, volume_min_sessions=5)
+
+
+# ── Zero-volume bars (feed gaps) ────────────────────────────────────────────
+
+def test_zero_volume_breakout_bar_skips_the_filter_instead_of_rejecting():
+    """yfinance occasionally reports Volume=0 for a real SPY bar; that is a data gap, not 'no participation'."""
+    df = _session([100, 101, 102, 103, 104, 105, 100])
+    df["vol_tod_avg"] = 1_000_000.0
+    df.iloc[4, df.columns.get_loc("Volume")] = 0   # the 2nd close outside the range
+
+    cfg = ORBCConfig(require_volume=True, require_vwap=False, require_atr=False)
+    state = detect_session_signals(df, cfg)
+
+    assert len(state["signals"]) == 1
+    sig = state["signals"][0]
+    assert sig["confirmation_count"] == 2
+    assert sig["filters"]["volume"].startswith("skipped (bar reports no volume")
+    assert sig["score_components"]["volume_thrust"] == pytest.approx(0.5)
+    assert state["rejections"] == []
+
+
+def test_zero_volume_bars_are_left_out_of_the_time_of_day_baseline():
+    from analysis.orbc_strategy import add_time_of_day_volume
+
+    days = pd.bdate_range("2026-07-06", periods=7)
+    df = to_market_tz(pd.concat(_session([100, 101, 102], date=str(d.date()), volume=100) for d in days))
+    third_session_open = df.index[df.index.strftime("%H:%M") == "09:30"][2]
+    df.loc[third_session_open, "Volume"] = 0
+
+    out = add_time_of_day_volume(df, lookback_sessions=10, min_sessions=5)
+    opens = out[out.index.strftime("%H:%M") == "09:30"]["vol_tod_avg"].tolist()
+
+    # Session 6 has 6 prior opens, one of them a zero gap: 5 valid, all 100.
+    assert opens[6] == pytest.approx(100.0), "a zero-volume gap must not drag the baseline down"
+    # Session 5 has only 4 valid prior opens, so it is below min_sessions.
+    assert pd.isna(opens[5])
