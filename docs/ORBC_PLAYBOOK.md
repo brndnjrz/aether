@@ -148,7 +148,7 @@ does not. Aether has no automated gap/volume scan across a saved list — check
 each candidate individually in Research, or use your external watchlist tool's
 own screener for this pass.
 
-**Dashboard.** Ten-second glance. Is the S&P above its 200-day? Where is VIX?
+**Command Center** (formerly Dashboard). Ten-second glance. Is the S&P above its 200-day? Where is VIX?
 This sets **position size**, not direction. High VIX means smaller size and
 wider stops.
 

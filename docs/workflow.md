@@ -1,7 +1,7 @@
 # Aether — Investing Workflow
 
 This app is a **research tool, not a trading platform**. There's no order execution, no
-brokerage connection, and no equity position-entry workflow — the Dashboard's Open Positions
+brokerage connection, and no equity position-entry workflow — Command Center's Open Positions
 summary will show "no open positions" until the app is wired to a real data source. The value is
 in the research and signal generation, not in logging equity trades. Options fills
 are the exception: the Options Log page is a real, working trade journal.
@@ -42,7 +42,7 @@ Trading/Options/Predictions/Strategy Lab signals were on screen during a given t
 window (fed by the activity log described under Trading Desk below).
 
 **Can't do:** there is no UI to log an *equity* position at all — that's tracked only by the
-Dashboard's Open Positions summary, which reflects whatever (if anything) is in the local
+Command Center's Open Positions summary, which reflects whatever (if anything) is in the local
 `positions` table, with no way to add to it from the app. This limitation does not apply to
 options, which are fully loggable here. It's also FIFO-only — if your actual fill order in a
 multi-lot contract isn't chronological in how you enter it, the matched round trips will be
@@ -153,7 +153,7 @@ separate from Steps 1-9 below.
 ## What the whole app fundamentally can't do
 
 - No brokerage connection or order execution, and no UI to log *equity* positions — the
-  Dashboard's Open Positions summary reflects whatever (if anything) is in the local `positions`
+  Command Center's Open Positions summary reflects whatever (if anything) is in the local `positions`
   table. Options fills are the exception — those have a real logging UI (the Options Log page)
   with automatic FIFO round-trip P&L.
 - No real-time data — everything runs on yfinance, which is delayed and occasionally
@@ -181,9 +181,9 @@ entry-hour, by-ticker, and day-of-week analytics build up over time instead of b
 
 ## 1. Day Trading Workflow
 
-### Step 1 — Regime and macro context (Dashboard)
+### Step 1 — Regime and macro context (Command Center)
 
-1.1 Open the Dashboard first, every session, before looking at any single ticker. Read the regime banner: Bull, Uptrend, Sideways, Downtrend, or Bear Market, derived from S&P vs. its 200-day MA.
+1.1 Open Command Center (formerly the Dashboard) first, every session, before looking at any single ticker. Read the S&P regime in the market tape: Bull, Uptrend, Sideways, Downtrend, or Bear Market, derived from S&P vs. its 200-day MA.
 
 1.2 Check the live index cards for SPY, QQQ, IWM, and VIX. A rising VIX alongside a Downtrend/Bear regime means wider, faster intraday swings — expect your stops to get tested more often. A low, flat VIX in a Bull/Uptrend regime means tighter, slower ranges.
 
@@ -281,7 +281,7 @@ entry-hour, by-ticker, and day-of-week analytics build up over time instead of b
 
 ### Step 1 — Regime and fundamentals context
 
-1.1 Open the Dashboard and read the regime banner and VIX level, same as the day trading workflow. Elevated VIX generally means richer premium across the board — note this before you even check ticker-specific IV.
+1.1 Open Command Center and read the S&P regime and VIX level in the market tape, same as the day trading workflow. Elevated VIX generally means richer premium across the board — note this before you even check ticker-specific IV.
 
 1.2 Open Research for your ticker and check the Quality/Value/Growth scorecard and any red flags.
 
