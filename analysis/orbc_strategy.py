@@ -197,6 +197,11 @@ def add_time_of_day_volume(
 
     `market_df` must already be in market time (call to_market_tz() first),
     otherwise "same clock time" would be computed in the wrong timezone.
+
+    Bars reporting zero (or negative) volume are treated as missing, not as
+    a real reading of zero: yfinance occasionally returns Volume=0 for a
+    regular-session SPY bar (e.g. 2026-10-06 09:50), and averaging that in
+    would understate the baseline for the next `lookback_sessions` days.
     """
     out = market_df.copy()
     if out.empty or "Volume" not in out.columns:
@@ -204,8 +209,9 @@ def add_time_of_day_volume(
         return out
     out = out.sort_index()
     clock = out.index.strftime("%H:%M")
+    valid_volume = out["Volume"].where(out["Volume"] > 0)
     out["vol_tod_avg"] = (
-        out["Volume"]
+        valid_volume
         .groupby(clock)
         .transform(lambda s: s.shift(1).rolling(lookback_sessions, min_periods=min_sessions).mean())
     )
@@ -342,7 +348,12 @@ def _check_filters(
         baseline_label = (
             "same-time-of-day average" if config.volume_baseline == "time_of_day" else "20-bar average"
         )
-        if vol_avg != vol_avg or vol_avg <= 0 or volume != volume:
+        if volume != volume or volume <= 0:
+            # A regular-session bar on a liquid name never really trades zero
+            # shares; Volume=0 is a feed gap. Skip rather than reject a breakout
+            # the data simply failed to measure.
+            detail["volume"] = "skipped (bar reports no volume - data gap)"
+        elif vol_avg != vol_avg or vol_avg <= 0:
             detail["volume"] = f"skipped (no {baseline_label} yet)"
         else:
             ratio = volume / vol_avg
@@ -427,7 +438,11 @@ def score_signal(
     else:
         confirmation = 0.5
 
-    volume_thrust = _clip01((volume / vol_avg - 1.0) / 1.0) if (vol_avg == vol_avg and vol_avg > 0) else 0.5
+    volume_thrust = (
+        _clip01((volume / vol_avg - 1.0) / 1.0)
+        if (vol_avg == vol_avg and vol_avg > 0 and volume == volume and volume > 0)
+        else 0.5   # missing baseline or a zero-volume data gap: neutral, not penalized
+    )
 
     if vwap == vwap and atr == atr and atr > 0:
         signed = (close - vwap) if direction == "long" else (vwap - close)
