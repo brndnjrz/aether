@@ -24,6 +24,8 @@ detect_recent_trendlines):
     direction            "bull" | "bear"
     pennant              bool — False means parallel-channel Flag
     pole_base_index/_price, pole_tip_index/_price
+    pole_tip_confirmed_index  bar on which the tip swing became knowable;
+                         the breakout search never starts before it
     pole_width           bars from base to tip
     pole_height          |tip_price - base_price|
     pole_height_pct      pole_height / pole_tip_price
@@ -85,6 +87,10 @@ def _detect_poles(swings: List[Dict[str, Any]], min_pole_pct: float) -> List[Dic
             "pole_base_price": float(base["price"]),
             "pole_tip_index": tip["index"],
             "pole_tip_price": float(tip["price"]),
+            # The bar on which the tip swing became knowable (the zigzag
+            # confirms a swing only once price has moved > 1 ATR away from
+            # it). Nothing that depends on the pole may act before this bar.
+            "pole_tip_confirmed_index": tip.get("confirmed_index", tip["index"]),
             "pole_width": tip["index"] - base["index"],
             "pole_height": float(pole_height),
             "pole_height_pct": float(pole_height_pct),
@@ -169,12 +175,21 @@ def _find_breakout(df: pd.DataFrame, pattern: Dict[str, Any]) -> Optional[Dict[s
     first bar whose close crosses the projected trendline in the pole's
     direction. Returns the updated pattern if found, else None (pattern
     stays unconfirmed and must not be surfaced — never signal before
-    confirmation)."""
+    confirmation).
+
+    The search also never starts before the pole tip's swing is confirmed.
+    The tip is often confirmed during the flag itself, but not always: when
+    it is confirmed later, a close beyond the line before that bar could not
+    have been recognized as a breakout of *this* pattern, so counting it
+    would be look-ahead (entering on a pattern that wasn't knowable yet).
+    The breakout window's end is unchanged; a pattern whose tip confirms
+    too late simply has no valid breakout."""
     tip_index = pattern["pole_tip_index"]
     window_end = pattern["flag_end_index"]
+    first_knowable = max(window_end, pattern.get("pole_tip_confirmed_index", tip_index)) + 1
     lookahead_end = min(len(df) - 1, window_end + max(MIN_FLAG_BARS, pattern["flag_width"]))
 
-    for idx in range(window_end + 1, lookahead_end + 1):
+    for idx in range(first_knowable, lookahead_end + 1):
         x = idx - tip_index
         upper_val = np.exp(pattern["upper_slope"] * x + pattern["upper_intercept"])
         lower_val = np.exp(pattern["lower_slope"] * x + pattern["lower_intercept"])

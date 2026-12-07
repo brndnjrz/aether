@@ -22,6 +22,7 @@ from typing import Any, Dict, Optional
 
 import pandas as pd
 
+from config.tz import MARKET_TZ
 from analysis.indicators import get_trend, detect_support_resistance
 from analysis.trendlines import detect_recent_trendlines, detect_swing_points
 from analysis.patterns import detect_candlestick_pattern
@@ -38,20 +39,42 @@ ABSORPTION_LOOKBACK = 5
 def resample_to_4h(df_1h: pd.DataFrame) -> Optional[pd.DataFrame]:
     """
     Resample 1h OHLCV bars into 4h buckets (yfinance has no native 4h
-    interval). Buckets are anchored to local midnight, not the market open,
-    so they won't line up exactly with a broker's 4H chart — a reasonable
-    approximation, not an exact match.
+    interval). Buckets are anchored to midnight New York wall-clock time
+    (00/04/08/12/16 ET every day), so they won't line up exactly with a
+    broker's session-aligned 4H chart — a reasonable approximation, not an
+    exact match.
+
+    Two details that used to be wrong:
+    - Buckets are cut on wall-clock time, not fixed 4-hour steps of absolute
+      time. Fixed steps anchored to the first day drift by an hour across a
+      daylight-saving change (08:00/12:00 ET before Nov 1 2026 became
+      07:00/11:00/15:00 after it), so "the 4H trend" meant different bars
+      depending on when the data was fetched.
+    - Each bucket carries `complete_at`: when its last 1h bar closes. A
+      bucket labeled 08:00 holds the 09:30, 10:30 and 11:30 bars, so it is
+      final at 12:30, not at label + 4h = 12:00. Backtests must filter on
+      `complete_at <= ts`; filtering on the label let 12:00-12:25 decisions
+      see the 11:30 bar's close (look-ahead).
     """
     if df_1h is None or df_1h.empty:
         logger.warning("resample_to_4h: no 1h input data to resample.")
         return None
-    agg = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
-    out = df_1h.resample("4h", origin="start_day").agg(agg)
+    idx = pd.DatetimeIndex(df_1h.index)
+    # Naive intraday timestamps from yfinance are exchange-local (see
+    # orbc_strategy.to_market_tz); tz-aware ones are converted to ET first.
+    local = idx.tz_localize(MARKET_TZ) if idx.tz is None else idx.tz_convert(MARKET_TZ)
+    work = df_1h.copy()
+    work["complete_at"] = local + pd.Timedelta(hours=1)
+    work.index = local.tz_localize(None)   # wall-clock ET for bucketing
+    agg = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum",
+           "complete_at": "max"}
+    out = work.resample("4h", origin="start_day").agg(agg)
     out = out.dropna(subset=["Open", "Close"])
     out = out[out["Volume"] > 0]
     if out.empty:
         logger.warning(f"resample_to_4h: resampled {len(df_1h)} 1h bars into 0 usable 4h bars.")
         return None
+    out.index = out.index.tz_localize(MARKET_TZ)
     logger.debug(f"resample_to_4h: {len(df_1h)} 1h bars -> {len(out)} 4h bars.")
     return out
 
@@ -356,10 +379,13 @@ def backtest_setup(ticker: str, max_holding_bars: int = 60) -> Dict[str, Any]:
             continue
 
         # Bars are labeled at their *start*, so a bucket only becomes fully
-        # known once its own duration has elapsed — filtering on start <= ts
-        # alone would let the still-forming current bucket (aggregated over
-        # its whole span) leak up to 4h/30m of future price action into ts.
-        d4 = df_4h[df_4h.index <= ts - pd.Timedelta(hours=4)]
+        # known once its last constituent bar has closed. For 30m bars that
+        # is start + 30m. For resampled 4H buckets it is `complete_at`, not
+        # start + 4h: an 08:00 bucket's last 1h bar (11:30) closes at 12:30.
+        if "complete_at" in df_4h.columns:
+            d4 = df_4h[df_4h["complete_at"] <= ts]
+        else:
+            d4 = df_4h[df_4h.index <= ts - pd.Timedelta(hours=4)]
         d30 = df_30m[df_30m.index <= ts - pd.Timedelta(minutes=30)]
         d5 = df_5m.iloc[: i + 1]
 
