@@ -1,27 +1,60 @@
 # Aether
 
-**Bottom line:** a Streamlit dashboard for independent traders — live technical analysis, fundamental scoring, an ML direction model (daily + intraday), options analytics, and AI-generated briefs, in one multi-page app. All data is live from yfinance. No mocks.
+A Streamlit dashboard for independent traders — live technical analysis, fundamental scoring, an ML direction model (daily + intraday), options analytics, and AI-generated briefs, in one multi-page app. 
+
+All data is live from yfinance. No mocks.
 
 Not a brokerage. Doesn't execute trades. Not financial advice.
 
+![Command Center](docs/screenshots/command-center.png)
+
+**Command Center**: market tape, active-ticker snapshot, and a two-pane 15m / 1D chart grid with shared overlays and a trend-alignment strip. Sector performance, S&P Markov regime, and recent activity sit below.
+
+![Trading Desk](docs/screenshots/trading-desk.png)
+
+**Trading Desk, Day Trading section**: the pinned chart strip, the session status banner, and the signal cards (VWAP, Momentum, Volume, Trend Alignment, Candlestick Pattern).
+
+![Research](docs/screenshots/research.png)
+
+**Research**: a one-page deep dive with the technical chart (swings, support and resistance trendlines, moving averages, volume, RSI), the fundamental scorecard, and the ML 5-day direction signal.
+
+![Strategy Lab](docs/screenshots/strategy-lab.png)
+
+**Strategy Lab, ORBC live scanner**: the opening range (09:30–09:40), closes outside the range, the SELL signal, VWAP, trendlines, and volume against its same-time-of-day average.
+
 ## Table of Contents
 
-- [What It Is](#what-it-is)
-- [Key Features](#key-features)
-- [Quick Start](#quick-start)
-- [Libraries Used](#libraries-used)
-- [AI & ML Model Overview](#ai--ml-model-overview)
-- [Setup Environment Using Anaconda](#setup-environment-using-anaconda)
-- [How to Run the Dashboard](#how-to-run-the-dashboard)
-- [How to Use](#how-to-use)
-- [Architecture & Workflow](#architecture--workflow)
-- [Project Structure](#project-structure)
-- [Extensibility & Customization](#extensibility--customization)
-- [Future Ideas (Not Yet Built)](#future-ideas-not-yet-built)
-- [Data Sources & Caching](#data-sources--caching)
-- [Reliability & Verification](#reliability--verification)
-- [Disclaimer & License](#disclaimer--license)
-- [Appendix: Helpful Commands](#appendix-helpful-commands)
+- [Aether](#aether)
+  - [Table of Contents](#table-of-contents)
+  - [What It Is](#what-it-is)
+  - [Key Features](#key-features)
+  - [Quick Start](#quick-start)
+  - [Libraries Used](#libraries-used)
+  - [AI \& ML Model Overview](#ai--ml-model-overview)
+    - [AI briefs (Claude or Ollama)](#ai-briefs-claude-or-ollama)
+    - [ML direction model](#ml-direction-model)
+    - [Intraday direction model (15-min)](#intraday-direction-model-15-min)
+    - [Horizon Cockpit — all five models at once](#horizon-cockpit--all-five-models-at-once)
+    - [Every signal expires](#every-signal-expires)
+    - [Options cost model — the correction that mattered most](#options-cost-model--the-correction-that-mattered-most)
+    - [Prediction Improvement Engine](#prediction-improvement-engine)
+  - [Setup Environment Using Anaconda](#setup-environment-using-anaconda)
+  - [How to Run the Dashboard](#how-to-run-the-dashboard)
+  - [How to Use](#how-to-use)
+    - [Command Center (Home)](#command-center-home)
+    - [Research](#research)
+    - [Options Log](#options-log)
+    - [Trading Desk](#trading-desk)
+    - [Strategy Lab](#strategy-lab)
+    - [Model Lab](#model-lab)
+  - [Architecture \& Workflow](#architecture--workflow)
+  - [Project Structure](#project-structure)
+  - [Extensibility \& Customization](#extensibility--customization)
+  - [Future Ideas (Not Yet Built)](#future-ideas-not-yet-built)
+  - [Data Sources \& Caching](#data-sources--caching)
+  - [Reliability \& Verification](#reliability--verification)
+  - [Disclaimer \& License](#disclaimer--license)
+  - [Appendix: Helpful Commands](#appendix-helpful-commands)
 
 ## What It Is
 
