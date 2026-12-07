@@ -1,27 +1,60 @@
 # Aether
 
-**Bottom line:** a Streamlit dashboard for independent traders — live technical analysis, fundamental scoring, an ML direction model (daily + intraday), options analytics, and AI-generated briefs, in one multi-page app. All data is live from yfinance. No mocks.
+A Streamlit dashboard for independent traders — live technical analysis, fundamental scoring, an ML direction model (daily + intraday), options analytics, and AI-generated briefs, in one multi-page app. 
+
+All data is live from yfinance. No mocks.
 
 Not a brokerage. Doesn't execute trades. Not financial advice.
 
+![Command Center](docs/screenshots/command-center.png)
+
+**Command Center**: market tape, active-ticker snapshot, and a two-pane 15m / 1D chart grid with shared overlays and a trend-alignment strip. Sector performance, S&P Markov regime, and recent activity sit below.
+
+![Trading Desk](docs/screenshots/trading-desk.png)
+
+**Trading Desk, Day Trading section**: the pinned chart strip, the session status banner, and the signal cards (VWAP, Momentum, Volume, Trend Alignment, Candlestick Pattern).
+
+![Research](docs/screenshots/research.png)
+
+**Research**: a one-page deep dive with the technical chart (swings, support and resistance trendlines, moving averages, volume, RSI), the fundamental scorecard, and the ML 5-day direction signal.
+
+![Strategy Lab](docs/screenshots/strategy-lab.png)
+
+**Strategy Lab, ORBC live scanner**: the opening range (09:30–09:40), closes outside the range, the SELL signal, VWAP, trendlines, and volume against its same-time-of-day average.
+
 ## Table of Contents
 
-- [What It Is](#what-it-is)
-- [Key Features](#key-features)
-- [Quick Start](#quick-start)
-- [Libraries Used](#libraries-used)
-- [AI & ML Model Overview](#ai--ml-model-overview)
-- [Setup Environment Using Anaconda](#setup-environment-using-anaconda)
-- [How to Run the Dashboard](#how-to-run-the-dashboard)
-- [How to Use](#how-to-use)
-- [Architecture & Workflow](#architecture--workflow)
-- [Project Structure](#project-structure)
-- [Extensibility & Customization](#extensibility--customization)
-- [Future Ideas (Not Yet Built)](#future-ideas-not-yet-built)
-- [Data Sources & Caching](#data-sources--caching)
-- [Reliability & Verification](#reliability--verification)
-- [Disclaimer & License](#disclaimer--license)
-- [Appendix: Helpful Commands](#appendix-helpful-commands)
+- [Aether](#aether)
+  - [Table of Contents](#table-of-contents)
+  - [What It Is](#what-it-is)
+  - [Key Features](#key-features)
+  - [Quick Start](#quick-start)
+  - [Libraries Used](#libraries-used)
+  - [AI \& ML Model Overview](#ai--ml-model-overview)
+    - [AI briefs (Claude or Ollama)](#ai-briefs-claude-or-ollama)
+    - [ML direction model](#ml-direction-model)
+    - [Intraday direction model (15-min)](#intraday-direction-model-15-min)
+    - [Horizon Cockpit — all five models at once](#horizon-cockpit--all-five-models-at-once)
+    - [Every signal expires](#every-signal-expires)
+    - [Options cost model — the correction that mattered most](#options-cost-model--the-correction-that-mattered-most)
+    - [Prediction Improvement Engine](#prediction-improvement-engine)
+  - [Setup Environment Using Anaconda](#setup-environment-using-anaconda)
+  - [How to Run the Dashboard](#how-to-run-the-dashboard)
+  - [How to Use](#how-to-use)
+    - [Command Center (Home)](#command-center-home)
+    - [Research](#research)
+    - [Options Log](#options-log)
+    - [Trading Desk](#trading-desk)
+    - [Strategy Lab](#strategy-lab)
+    - [Model Lab](#model-lab)
+  - [Architecture \& Workflow](#architecture--workflow)
+  - [Project Structure](#project-structure)
+  - [Extensibility \& Customization](#extensibility--customization)
+  - [Future Ideas (Not Yet Built)](#future-ideas-not-yet-built)
+  - [Data Sources \& Caching](#data-sources--caching)
+  - [Reliability \& Verification](#reliability--verification)
+  - [Disclaimer \& License](#disclaimer--license)
+  - [Appendix: Helpful Commands](#appendix-helpful-commands)
 
 ## What It Is
 
@@ -50,7 +83,7 @@ Not a brokerage. Doesn't execute trades. Not financial advice.
 
 **One ticker drives everything.** The sidebar's Active ticker box (and its watchlist, click a row to switch) feeds every page and section. Typing a ticker into any section's own box makes it the active one everywhere. Navigation is a single bar across the top.
 
-Every Analyze click, options view, and prediction on the Trading Desk logs to a local activity log — later surfaced by Options Log's "what were you looking at" picker and the Dashboard's Recent Activity feed.
+Every Analyze click, options view, and prediction on the Trading Desk logs to a local activity log — later surfaced by Options Log's "what were you looking at" picker and Command Center's Recent Activity feed.
 
 ## Quick Start
 
@@ -226,35 +259,30 @@ Full technical writeup, including the exact formulas and storage layout: `docs/M
    ```bash
    streamlit run app.py
    ```
-5. The sidebar shows a green **🤖 AI: ...** badge once a provider is connected.
+5. The sidebar shows a green **AI online** caption with the provider name once one is connected ("AI offline" otherwise).
 
 ## How to Use
 
-### Dashboard (Home)
+### Command Center (Home)
 
-Landing page. No input required — just open the app.
+Landing page (replaced the Dashboard). It follows the sidebar's **Active ticker**; no other input required.
 
-- Regime banner (Bull/Uptrend/Sideways/Downtrend/Bear vs. the S&P's 200-day MA)
-- Live index cards (SPY/QQQ/IWM/VIX)
-- **Market Regime (Markov)** — a probabilistic second opinion on the same trend, reusing the Markov model Trading Desk runs per-ticker, applied to the S&P 500
-- Sector performance
-- Open positions (empty until logged)
-- **Recent Activity** — the last 8 logged events across Trading Desk and Strategy Lab, newest first
+- **Market tape** — session state (pre-market / open / after-hours / closed), S&P 500, NASDAQ, Dow, Russell 2000, VIX with its 1-week change, and the S&P regime (Bull/Uptrend/Sideways/Downtrend/Bear vs. the 200-day MA)
+- **Active-ticker snapshot** — price, previous close, day range, volume vs 20-day, ATR %, daily RSI, 52-week position
+- **Multi-timeframe chart grid** — 1, 2, or 4 panes (default 5m / 1h / 1D / 1W), any of 1m·5m·15m·30m·1h·4h·1D·1W, shared overlays (EMA 9/20, SMA 50/200, VWAP, Bollinger), zoom, volume and RSI toggles, a trend-alignment strip, and an optional **Live charts (60s)** refresh that reruns only the grid. Panes show the still-forming bar (display only, never fed to a model)
+- **Below the grid** — sector performance, **S&P 500 regime (Markov)** (a probabilistic second opinion on the same trend, reusing the Markov model Trading Desk runs per-ticker), open positions (empty until logged), and **Recent activity** (last 10 logged events, newest first)
 
-**Example:** start every session here for a 10-second market read — if the regime banner says "Downtrend" and VIX is elevated, that's a cue to size down before opening Trading Desk. Once you've logged a few Trading Desk/Strategy Lab actions, Recent Activity doubles as a "what was I doing yesterday" scroll-back.
+**Example:** start every session here for a 10-second market read — if the tape says "Downtrend" and VIX is elevated, that's a cue to size down before opening Trading Desk. Check whether the four panes agree before hunting for a setup. Once you've logged a few Trading Desk/Strategy Lab actions, Recent Activity doubles as a "what was I doing yesterday" scroll-back.
 
 ### Research
 
-Enter a ticker + lookback period — loads automatically, no button to click.
+Follows the active ticker; pick a lookback period — loads automatically, no button to click. One page, no tabs:
 
-- **Chart & Technicals** — candlestick + SMA/Bollinger/support-resistance/trendlines
-- **Fundamentals** — Quality/Value/Growth 0–100 scores + red flags
-- **Options** — IV Rank, ATM IV, IV/RV
-- **News & Sentiment** — VADER-scored headlines, display-only
-- **AI Brief** — one-click investment summary
-- **ML Direction Signal** — runs automatically between the scorecard and the chart
+- **Chart + signal rail** — candlestick + SMA/Bollinger/support-resistance/trendlines/swing points, with the **Fundamental scorecard** and the **ML Direction Signal** beside it
+- **Fundamentals** | **Options** panels — Quality/Value/Growth 0–100 scores + red flags; IV Rank, ATM IV, IV/RV
+- **News & Sentiment** | **AI Brief** panels — VADER-scored headlines (display-only); one-click investment summary
 
-**Example:** type `NVDA` in the sidebar's Quick Lookup (or directly in Research's ticker box), pick a 1-year lookback, and skim top-to-bottom: fundamentals scorecard first (does the business hold up?), then the ML Direction Signal (does the model see a near-term edge?), then click **Generate Stock Brief** to have the AI tie both together in plain English before you move to Trading Desk to act on it.
+**Example:** type `NVDA` in the sidebar's Active ticker box (or directly in Research's ticker box), pick a 1-year lookback, and skim top-to-bottom: fundamentals scorecard first (does the business hold up?), then the ML Direction Signal (does the model see a near-term edge?), then click **Generate Stock Brief** to have the AI tie both together in plain English before you move to Trading Desk to act on it.
 
 ### Options Log
 
@@ -268,7 +296,7 @@ The trade journal — the only page where you log trades. Enter each options fil
 
 ### Trading Desk
 
-Four tabs:
+A **Pin charts** toggle (on by default) keeps a compact two-pane chart grid (15m / 1D) of the active ticker above whichever section is open. Below it, a section switcher with four sections (only the selected one runs):
 
 - **Day Trading** — VWAP deviation, momentum, volume ratio, trend alignment (all interval-aware except Trend Alignment, which stays on daily SMA20/50/200 + EMA50 by design), candlestick pattern detection, and Flag/Pennant continuation-pattern detection (`analysis/flag_pennant_detection.py` + `flag_pennant_scoring.py`) drawn directly on the chart with a 0–100 confidence score. Signals combine into a Suggested Entry/Stop/Target card via majority vote, plus an AI Day Trading Brief and a MACD-cross backtest.
 - **Options** — IV Rank/Percentile, a GARCH(1,1) forward volatility forecast vs. ATM IV, the full chain, P&L diagrams, Black-Scholes Greeks, and an AI Options Brief.
@@ -320,7 +348,7 @@ Read-only track record for both ML models — the **Prediction Improvement Engin
 
 ## Architecture & Workflow
 
-No central orchestrator. `app.py` sets page config, theme, and the sidebar, then `st.navigation()` routes between six independent pages (Dashboard, Research, Options Log, Trading Desk, Strategy Lab, Model Lab). Each page:
+No central orchestrator. `app.py` sets page config, theme, and the sidebar, then `st.navigation()` routes between six independent pages (Command Center, Trading Desk, Research, Strategy Lab, Model Lab, Options Log) in a top navigation bar. Before routing, it restyles the Plotly themes (`ui/theme.py`) and settles one active ticker that every page and section follows (`ui/ticker_sync.py`). Each page:
 
 1. **Fetches** — price/fundamentals/options/news via `data/*.py`, cached per `config/settings.py` TTLs
 2. **Computes** — indicators, scores, or the ML ensemble via `analysis/*.py`
@@ -348,12 +376,19 @@ aether/
 │   ├── settings.py          # API keys, AI provider + per-brief model routing, cache TTLs, risk defaults
 │   └── tz.py                # US/Eastern time helpers — all user-facing timestamps are explicit ET
 ├── pages/
-│   ├── home.py               # Dashboard — market overview, regime Markov, sector performance, positions, recent activity
-│   ├── research.py           # Research page
+│   ├── home.py               # Command Center — market tape, active-ticker snapshot, multi-timeframe chart grid, sectors, regime Markov, positions, recent activity
+│   ├── research.py           # Research — one-page single-ticker deep dive
 │   ├── portfolio.py          # Options Log — the trade journal + pattern-finding analytics
 │   ├── strategy_lab.py       # ORBC scanner+backtest + read-only Intraday Predictions reference panel
-│   ├── trading.py            # Trading Desk — Day Trading / Options / News / Predictions tabs
+│   ├── trading.py            # Trading Desk entry point — pinned charts + Day Trading / Options / News / Predictions sections (in ui/trading/)
 │   └── model_lab.py          # Model Lab — read-only prediction performance dashboard (Prediction Improvement Engine)
+├── ui/
+│   ├── shell.py              # Sidebar (active ticker, watchlist, AI status), market tape, page_header
+│   ├── charts.py             # Multi-timeframe chart grid, rendered in st.fragment
+│   ├── chart_figures.py      # Streamlit-free figure building (gap removal, overlays) — tested offline
+│   ├── ticker_sync.py        # One active ticker across pages — Streamlit-free, tested offline
+│   ├── theme.py              # Restyles plotly_dark / plotly_white in place
+│   └── trading/              # Trading Desk sections (daytrading, options, news, predictions, horizon_cockpit, common)
 ├── analysis/
 │   ├── indicators.py          # RSI, MACD, ADX, Bollinger Bands, etc.
 │   ├── patterns.py            # Candlestick pattern detectors (Doji, Engulfing, Inside Bar, NR4)
