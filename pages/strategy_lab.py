@@ -436,8 +436,18 @@ def _orbc_config_controls(key_prefix: str) -> tuple:
         st.markdown("**Filters**")
         f1, f2, f3 = st.columns(3)
         require_volume = f1.checkbox("Volume confirmation", value=True, key=f"{key_prefix}_f_vol")
+        volume_baseline_label = f1.selectbox(
+            "Volume baseline",
+            ["Same time of day (prior 10 sessions)", "Last 20 bars (legacy)"],
+            index=0, key=f"{key_prefix}_vol_base", disabled=not require_volume,
+            help=(
+                "Same time of day compares a bar with earlier sessions' bars at the same "
+                "clock time. The 20-bar average is inflated in the first hour by the "
+                "opening and closing auction bars, so it rejects most morning breakouts."
+            ),
+        )
         volume_multiple = f1.number_input(
-            "× 20-bar avg volume", min_value=0.1, max_value=5.0, value=1.0, step=0.1,
+            "× baseline volume", min_value=0.1, max_value=5.0, value=1.0, step=0.1,
             key=f"{key_prefix}_vol_mult", disabled=not require_volume,
         )
         require_vwap = f2.checkbox("VWAP alignment", value=True, key=f"{key_prefix}_f_vwap",
@@ -494,6 +504,7 @@ def _orbc_config_controls(key_prefix: str) -> tuple:
         entry_cutoff=dtime(int(cutoff_hour), int(cutoff_minute)),
         require_volume=require_volume,
         volume_multiple=float(volume_multiple),
+        volume_baseline="rolling_20" if volume_baseline_label.startswith("Last 20") else "time_of_day",
         require_vwap=require_vwap,
         require_atr=require_atr,
         atr_multiple=float(atr_multiple),
@@ -625,9 +636,13 @@ def _orbc_signal_chart(session_df: pd.DataFrame, orange: dict, signals: list, re
                name="Volume", showlegend=False),
         row=2, col=1,
     )
-    if "vol_sma_20" in session_df.columns:
+    vol_col, vol_name = (
+        ("vol_tod_avg", "Vol same-time avg") if config.volume_baseline == "time_of_day"
+        else ("vol_sma_20", "Vol 20-bar avg")
+    )
+    if vol_col in session_df.columns:
         fig.add_trace(
-            go.Scatter(x=session_df.index, y=session_df["vol_sma_20"], name="Vol 20-bar avg",
+            go.Scatter(x=session_df.index, y=session_df[vol_col], name=vol_name,
                        line=dict(color="#ff9800", width=1.5)),
             row=2, col=1,
         )

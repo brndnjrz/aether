@@ -60,7 +60,7 @@ round-trips has to start over.
 
 | Filter | Rule | Why |
 |---|---|---|
-| Volume | breakout bar volume > 20-bar average | a breakout nobody participates in is not a breakout |
+| Volume | breakout bar volume > average volume at the same clock time over the prior 10 sessions | a breakout nobody participates in is not a breakout |
 | VWAP | longs only above VWAP, shorts only below | don't fight the session's average price |
 | ATR | Range Size > 0.5 × ATR(14) | skip dead, coiled opens |
 | Time | entries only between range end and 11:00 ET | the edge decays into midday chop |
@@ -118,7 +118,8 @@ In the ORBC tab's **Strategy parameters** panel:
 | Confirm on close # | 2 | the core rule; 1 disables confirmation entirely |
 | Give up after close # | 3 | filter-fallthrough window |
 | Entry cutoff | 11:00 ET | |
-| Volume confirmation | on, 1.0× | multiplier of the 20-bar average |
+| Volume confirmation | on, 1.0× | multiplier of the volume baseline |
+| Volume baseline | same time of day | prior 10 sessions at the same clock time; filter skips until 5 exist. "Last 20 bars (legacy)" is still selectable |
 | VWAP alignment | on | |
 | ATR range filter | on, 0.5× | see caveat below |
 | Allow longs / shorts | both on | |
@@ -166,7 +167,7 @@ ORBC** on your best candidate and let the range form.
    confirms you get a green BUY or red SELL box with entry, stop, target, R:R,
    and a confidence score.
 4. **Read the ✕ marks.** These are breakouts that reached the confirmation count
-   but a filter rejected — hover for the reason. "Volume 0.6× the average" is
+   but a filter rejected — hover for the reason. "Volume 0.6× the same-time-of-day average" is
    the most useful thing on the chart: a breakout happened and nobody showed up.
 5. **Open the Confidence breakdown** before acting. A 75+ with volume thrust and
    VWAP alignment both high is a different trade than a 45 that squeaked past.
@@ -233,3 +234,20 @@ Backtest results are close-to-close with no intrabar fills, no slippage, and no
 commissions. Real execution will be worse than the equity curve.
 
 Not financial advice.
+
+## Design decision: volume baseline (December 6, 2026)
+
+The volume filter originally compared the breakout bar with the shared 20-bar
+average (`vol_sma_20`). In the first hour that window holds the prior day's
+closing-auction bar and today's opening-auction bar. On yfinance's consolidated
+feed those can be 10x+ a normal bar (SPY, Dec 3 2026: the 09:30 bar was 12.6x
+the prior day's median bar), so a 10:00 breakout with 3x normal volume read as
+0.93x "average" and was rejected. Over 60 SPY sessions the filter kept 9 of 57
+breakouts; it was mostly measuring auction size.
+
+The default is now `volume_baseline="time_of_day"`: mean volume at the same ET
+clock time over the prior 10 sessions (strictly prior, so no look-ahead), via
+`add_time_of_day_volume()`. Same 60 sessions: 38 of 57 kept. `vol_sma_20`
+itself is unchanged because flag/pennant scoring, the MTF setups, and the
+intraday model's `vol_ratio` feature all read it. The confidence score's volume
+thrust uses the same baseline as the filter.
