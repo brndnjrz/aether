@@ -105,6 +105,25 @@ def drop_incomplete_bars(
     return df.loc[complete]
 
 
+def latest_session(df: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
+    """
+    Rows of `df` from its most recent New York calendar date.
+
+    For intraday frames fetched over several days so that rolling indicators
+    (RSI 14, vol_sma_20, EMA 20, MACD) are warmed up at the open, then
+    trimmed to the current session for display. A naive index is treated as
+    exchange-local ET, matching yfinance's intraday timestamps.
+    """
+    if df is None or df.empty:
+        return df
+    from config.tz import MARKET_TZ
+
+    idx = pd.DatetimeIndex(df.index)
+    local = idx.tz_localize(MARKET_TZ) if idx.tz is None else idx.tz_convert(MARKET_TZ)
+    dates = local.date
+    return df.loc[dates == dates[-1]]
+
+
 def get_current_price(ticker: str) -> Optional[float]:
     df = get_price_history(ticker, period="5d", interval="1d")
     if df is not None and not df.empty:

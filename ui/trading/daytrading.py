@@ -9,7 +9,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import pandas as pd
 import numpy as np
-from data.price_data import get_price_history
+from data.price_data import get_price_history, latest_session
 from analysis.indicators import calculate_indicators
 from data.macro_data import get_vix_data
 from data.macro_data import get_sp500_regime
@@ -39,7 +39,14 @@ logger = logging.getLogger(__name__)
 
 @st.cache_data(ttl=60)
 def _load_intraday(ticker: str, interval: str):
-    period = "1d" if interval in ("5m", "15m") else "5d"
+    # Indicators are computed over 5 sessions, then trimmed to the latest one
+    # for display. Fetching only today's session (period="1d") left RSI-14,
+    # MACD and vol_sma_20 NaN until 14-20 bars into the day — on 15m bars the
+    # Momentum card read n/a until ~12:45 ET and Volume until ~14:15 ET,
+    # exactly the hours this page is used. Everything downstream (opening
+    # range, chart, patterns) still expects today's bars only, hence the trim.
+    multi_session = interval in ("5m", "15m")
+    period = "5d"
     # ttl=60 to match this wrapper. get_price_history keeps its own 300s
     # module cache, so without it a 60s refresh kept returning 5-minute-old bars.
     df = get_price_history(ticker, period=period, interval=interval, ttl=60)
@@ -47,6 +54,8 @@ def _load_intraday(ticker: str, interval: str):
         logger.debug(f"[trading] Intraday load for {ticker} ({interval}) came back empty")
         return df
     df = calculate_indicators(df)
+    if multi_session:
+        df = latest_session(df)
     logger.debug(f"[trading] Intraday load for {ticker} ({interval}) succeeded with {len(df)} rows")
     return df
 
