@@ -182,8 +182,9 @@ def test_filter_block_at_count_two_falls_through_to_count_three():
     breakout bar has below-average volume, the 3rd has a surge.
     """
     df = _session([100, 101, 102, 103, 104, 105, 100])
-    # vol_sma_20 needs history; supply it directly so the filter is decidable.
-    df["vol_sma_20"] = 1_000_000.0
+    # The default time-of-day baseline needs prior sessions; supply it directly
+    # so the filter is decidable on a single synthetic session.
+    df["vol_tod_avg"] = 1_000_000.0
     df["Volume"] = 1_000_000
     df.iloc[4, df.columns.get_loc("Volume")] = 500_000    # 2nd close out: weak
     df.iloc[5, df.columns.get_loc("Volume")] = 3_000_000  # 3rd close out: surge
@@ -202,7 +203,7 @@ def test_filter_block_at_count_two_falls_through_to_count_three():
 def test_signal_expires_after_max_confirmation_closes():
     """Beyond max_confirmation_closes the episode is dead even if closes continue."""
     df = _session([100, 101, 102, 103, 104, 105, 106, 107])
-    df["vol_sma_20"] = 1_000_000.0
+    df["vol_tod_avg"] = 1_000_000.0
     df["Volume"] = 100  # every breakout bar fails the volume filter
 
     cfg = ORBCConfig(require_volume=True, require_vwap=False, require_atr=False,
@@ -390,7 +391,7 @@ def test_confidence_score_is_bounded_and_has_components():
 def test_volume_surge_scores_higher_than_weak_volume():
     def score_with_volume(breakout_volume):
         df = _session([100, 101, 102, 103, 104, 100])
-        df["vol_sma_20"] = 1_000_000.0
+        df["vol_tod_avg"] = 1_000_000.0
         df["Volume"] = 1_000_000
         df.iloc[4, df.columns.get_loc("Volume")] = breakout_volume
         cfg = ORBCConfig(require_volume=False, require_vwap=False, require_atr=False)
@@ -509,3 +510,118 @@ def test_invalid_config_raises():
         ORBCConfig(stop_method="nonsense")
     with pytest.raises(ValueError):
         ORBCConfig(allow_long=False, allow_short=False)
+
+
+# ── Time-of-day volume baseline ─────────────────────────────────────────────
+
+def _multi_session(n_prior, today_closes, normal=1_000_000, auction=10_000_000, today_breakout_volume=None):
+    """
+    `n_prior` flat full sessions (78 bars, no breakout) followed by one session
+    with `today_closes`. Every session's 09:30 and 15:55 bars carry auction-sized
+    volume, like a consolidated feed; all other bars carry `normal`.
+    """
+    from analysis.orbc_strategy import add_time_of_day_volume  # noqa: F401  (import contract)
+
+    days = pd.bdate_range("2026-07-06", periods=n_prior + 1)
+    frames = []
+    for i, day in enumerate(days):
+        closes = [100.0] * 78 if i < n_prior else today_closes
+        s = _session(closes, date=str(day.date()), volume=normal)
+        s.iloc[0, s.columns.get_loc("Volume")] = auction
+        if len(s) == 78:
+            s.iloc[-1, s.columns.get_loc("Volume")] = auction
+        frames.append(s)
+    df = pd.concat(frames)
+    if today_breakout_volume is not None:
+        today = df.index.normalize() == days[-1].tz_localize("America/New_York")
+        pos = [i for i, flag in enumerate(today) if flag]
+        for p in pos[3:]:   # every bar from 09:45 on (the breakout candidates)
+            df.iloc[p, df.columns.get_loc("Volume")] = today_breakout_volume
+    df["vol_sma_20"] = df["Volume"].rolling(20).mean()
+    return df
+
+
+def test_time_of_day_baseline_uses_only_prior_sessions():
+    """Each bar's baseline is the mean of earlier sessions at the same clock time — never its own session."""
+    from analysis.orbc_strategy import add_time_of_day_volume
+
+    days = pd.bdate_range("2026-07-06", periods=7)
+    frames = []
+    for i, day in enumerate(days):
+        frames.append(_session([100, 101, 102], date=str(day.date()), volume=100 * (i + 1)))
+    df = to_market_tz(pd.concat(frames))
+
+    out = add_time_of_day_volume(df, lookback_sessions=10, min_sessions=5)
+    first_bar = out[out.index.strftime("%H:%M") == "09:30"]["vol_tod_avg"].tolist()
+
+    assert all(pd.isna(v) for v in first_bar[:5]), "fewer than 5 prior sessions must be NaN"
+    assert first_bar[5] == pytest.approx((100 + 200 + 300 + 400 + 500) / 5)
+    assert first_bar[6] == pytest.approx((100 + 200 + 300 + 400 + 500 + 600) / 6)
+
+    # Changing the last session's own volume must not change its baseline (no look-ahead).
+    df2 = df.copy()
+    df2.loc[df2.index.normalize() == df2.index.normalize()[-1], "Volume"] = 10**9
+    out2 = add_time_of_day_volume(df2, lookback_sessions=10, min_sessions=5)
+    assert out2["vol_tod_avg"].iloc[-1] == pytest.approx(out["vol_tod_avg"].iloc[-1])
+
+
+def test_opening_auction_no_longer_blocks_a_real_volume_breakout():
+    """
+    The bug this baseline fixes: a breakout at 1.3x normal volume reads as
+    "below average" against a 20-bar window holding the auction bars, so the
+    legacy baseline rejects it while the time-of-day baseline accepts it.
+    """
+    today = [100, 101, 102, 103, 104, 105, 106]
+    df = _multi_session(n_prior=6, today_closes=today, today_breakout_volume=1_300_000)
+    filters = dict(require_volume=True, require_vwap=False, require_atr=False)
+
+    legacy = detect_orbc_signals(df, ORBCConfig(volume_baseline="rolling_20", **filters))
+    fixed = detect_orbc_signals(df, ORBCConfig(volume_baseline="time_of_day", **filters))
+
+    assert legacy == [], "20-bar baseline should be dragged up by the auction bars and reject"
+    assert len(fixed) == 1
+    assert fixed[0]["timestamp"].strftime("%H:%M") == "09:50"
+    assert fixed[0]["filters"]["volume"] == pytest.approx(1.3)
+
+
+def test_time_of_day_baseline_gives_same_result_on_a_utc_index():
+    """The clock time must be taken in market time, not in whatever tz the index arrives in."""
+    today = [100, 101, 102, 103, 104, 105, 106]
+    df = _multi_session(n_prior=6, today_closes=today, today_breakout_volume=1_300_000)
+    utc = df.copy()
+    utc.index = utc.index.tz_convert("UTC")
+    cfg = ORBCConfig(require_volume=True, require_vwap=False, require_atr=False)
+
+    a = detect_orbc_signals(df, cfg)
+    b = detect_orbc_signals(utc, cfg)
+    assert [s["timestamp"] for s in a] == [s["timestamp"] for s in b]
+    assert len(a) == 1
+
+
+def test_time_of_day_filter_skips_when_history_is_too_short():
+    """Under volume_min_sessions of history the filter skips and says so, rather than rejecting."""
+    today = [100, 101, 102, 103, 104, 105, 106]
+    df = _multi_session(n_prior=2, today_closes=today, today_breakout_volume=100)
+    cfg = ORBCConfig(require_volume=True, require_vwap=False, require_atr=False)
+
+    signals = detect_orbc_signals(df, cfg)
+    assert len(signals) == 1
+    assert str(signals[0]["filters"]["volume"]).startswith("skipped")
+
+
+def test_backtest_and_live_scanner_use_the_time_of_day_baseline():
+    today = [100, 101, 102, 103, 104, 105, 106]
+    df = _multi_session(n_prior=6, today_closes=today, today_breakout_volume=1_300_000)
+    cfg = ORBCConfig(require_volume=True, require_vwap=False, require_atr=False)
+
+    assert backtest_orbc("TEST", cfg, df=df)["num_trades"] == 1
+    state = latest_session_state(df, cfg)
+    assert len(state["signals"]) == 1
+    assert "vol_tod_avg" in state["session_df"].columns   # the page charts this column
+
+
+def test_invalid_volume_baseline_is_rejected():
+    with pytest.raises(ValueError):
+        ORBCConfig(volume_baseline="vwap")
+    with pytest.raises(ValueError):
+        ORBCConfig(volume_lookback_sessions=3, volume_min_sessions=5)

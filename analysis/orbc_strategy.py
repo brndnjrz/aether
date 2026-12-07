@@ -58,6 +58,17 @@ MARKET_OPEN = dtime(9, 30)
 STOP_METHODS = ("opening_range", "atr", "percent")
 TARGET_METHODS = ("risk_reward", "atr", "opening_range_extension")
 
+# What "average volume" means for the volume filter and the volume-thrust score.
+#   time_of_day: mean volume at the same ET clock time over prior sessions
+#                (column vol_tod_avg, added by add_time_of_day_volume).
+#   rolling_20:  the shared 20-bar average from calculate_indicators (vol_sma_20).
+# rolling_20 is distorted in the first hour: its window spans the prior day's
+# closing-auction bar and today's opening-auction bar, which on consolidated
+# feeds can be 10x+ a normal bar, so a breakout with 3x normal volume can still
+# read as "below average". Comparing like-for-like clock times removes that.
+VOLUME_BASELINES = ("time_of_day", "rolling_20")
+VOLUME_BASELINE_COLUMNS = {"time_of_day": "vol_tod_avg", "rolling_20": "vol_sma_20"}
+
 # Confidence-score weights (sum to 1.0). Weighted toward what is actually
 # observable at the signal bar rather than cosmetic range shape.
 SCORE_WEIGHTS = {
@@ -88,7 +99,13 @@ class ORBCConfig:
     entry_cutoff: dtime = dtime(11, 0)
 
     require_volume: bool = True
-    volume_multiple: float = 1.0        # Volume > multiple * vol_sma_20
+    volume_multiple: float = 1.0        # Volume > multiple * baseline (see volume_baseline)
+    volume_baseline: str = "time_of_day"
+    # Sessions averaged per clock time, and the fewest that count as a baseline.
+    # 10 sessions is two trading weeks: long enough to smooth one unusual day,
+    # short enough to track a volume regime change. Below 5 the filter skips.
+    volume_lookback_sessions: int = 10
+    volume_min_sessions: int = 5
     require_vwap: bool = True
     require_atr: bool = True
     atr_multiple: float = 0.5           # opening range size > multiple * ATR
@@ -122,6 +139,10 @@ class ORBCConfig:
             raise ValueError(f"stop_method must be one of {STOP_METHODS}")
         if self.target_method not in TARGET_METHODS:
             raise ValueError(f"target_method must be one of {TARGET_METHODS}")
+        if self.volume_baseline not in VOLUME_BASELINES:
+            raise ValueError(f"volume_baseline must be one of {VOLUME_BASELINES}")
+        if self.volume_min_sessions < 1 or self.volume_lookback_sessions < self.volume_min_sessions:
+            raise ValueError("need 1 <= volume_min_sessions <= volume_lookback_sessions")
         if not (self.allow_long or self.allow_short):
             raise ValueError("at least one of allow_long/allow_short must be True")
 
@@ -158,6 +179,47 @@ def to_market_tz(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     out.index = idx
     return out
+
+
+def add_time_of_day_volume(
+    market_df: pd.DataFrame,
+    lookback_sessions: int = 10,
+    min_sessions: int = 5,
+) -> pd.DataFrame:
+    """
+    Add `vol_tod_avg`: for each bar, the mean Volume of bars stamped at the
+    same ET clock time over the previous `lookback_sessions` sessions.
+
+    Strictly prior sessions only — the bar's own volume and anything later in
+    its own session never enter its baseline, so this is safe for backtests.
+    NaN until `min_sessions` prior sessions exist at that clock time; the
+    volume filter then skips (and says so) rather than rejecting.
+
+    `market_df` must already be in market time (call to_market_tz() first),
+    otherwise "same clock time" would be computed in the wrong timezone.
+    """
+    out = market_df.copy()
+    if out.empty or "Volume" not in out.columns:
+        out["vol_tod_avg"] = np.nan
+        return out
+    out = out.sort_index()
+    clock = out.index.strftime("%H:%M")
+    out["vol_tod_avg"] = (
+        out["Volume"]
+        .groupby(clock)
+        .transform(lambda s: s.shift(1).rolling(lookback_sessions, min_periods=min_sessions).mean())
+    )
+    return out
+
+
+def _prepare_market_frame(df: pd.DataFrame, config: ORBCConfig) -> pd.DataFrame:
+    """Normalize to market time and add the volume baseline the config asks for."""
+    market_df = to_market_tz(df)
+    if config.volume_baseline == "time_of_day" and "vol_tod_avg" not in market_df.columns:
+        market_df = add_time_of_day_volume(
+            market_df, config.volume_lookback_sessions, config.volume_min_sessions
+        )
+    return market_df
 
 
 def _minutes_since_open(ts: pd.Timestamp) -> int:
@@ -271,19 +333,23 @@ def _check_filters(
 
     close = _col(session_df, "Close", pos)
     volume = _col(session_df, "Volume", pos)
-    vol_avg = _col(session_df, "vol_sma_20", pos)
+    vol_col = VOLUME_BASELINE_COLUMNS[config.volume_baseline]
+    vol_avg = _col(session_df, vol_col, pos)
     vwap = _col(session_df, "VWAP", pos)
     atr = _col(session_df, "ATR", pos)
 
     if config.require_volume:
+        baseline_label = (
+            "same-time-of-day average" if config.volume_baseline == "time_of_day" else "20-bar average"
+        )
         if vol_avg != vol_avg or vol_avg <= 0 or volume != volume:
-            detail["volume"] = "skipped (no 20-bar volume average yet)"
+            detail["volume"] = f"skipped (no {baseline_label} yet)"
         else:
             ratio = volume / vol_avg
             detail["volume"] = round(ratio, 2)
             if ratio <= config.volume_multiple:
                 failures.append(
-                    f"breakout volume {ratio:.2f}x the 20-bar average, needs > {config.volume_multiple:.2f}x"
+                    f"breakout volume {ratio:.2f}x the {baseline_label}, needs > {config.volume_multiple:.2f}x"
                 )
 
     if config.require_vwap:
@@ -336,6 +402,7 @@ def score_signal(
     direction: str,
     orange: Dict[str, Any],
     breach_distances: List[float],
+    volume_col: str = "vol_sma_20",
 ) -> Dict[str, Any]:
     """
     0-100 confidence for a confirmed signal, from volume thrust, VWAP
@@ -344,12 +411,14 @@ def score_signal(
 
     Uses only bars up to and including the signal bar. Missing indicator
     columns fall back to a neutral 0.5 sub-score instead of penalizing.
+    `volume_col` is the volume baseline column; detect_session_signals passes
+    the one the config's volume filter uses so the score and filter agree.
     """
     atr = _col(session_df, "ATR", pos)
     close = _col(session_df, "Close", pos)
     vwap = _col(session_df, "VWAP", pos)
     volume = _col(session_df, "Volume", pos)
-    vol_avg = _col(session_df, "vol_sma_20", pos)
+    vol_avg = _col(session_df, volume_col, pos)
     ema9 = _col(session_df, "EMA_9", pos)
     ema20 = _col(session_df, "EMA_20", pos)
 
@@ -398,7 +467,9 @@ def detect_session_signals(
     Run the ORBC state machine over a single session's bars.
 
     `session_df` must be one ET calendar day of intraday bars carrying the
-    indicator columns from calculate_indicators() (ATR/VWAP/vol_sma_20/EMA),
+    indicator columns from calculate_indicators() (ATR/VWAP/vol_sma_20/EMA)
+    plus vol_tod_avg when volume_baseline="time_of_day" (the multi-session
+    entry points add it; a bare session frame without it skips the filter),
     with its index already in market time — call to_market_tz() first.
 
     Returns a dict with the opening range, every signal that fired, and a
@@ -523,7 +594,10 @@ def detect_session_signals(
             "bar_position": pos,
             "filters": filter_detail,
         }
-        signal.update(score_signal(session_df, pos, direction, orange, breach_distances))
+        signal.update(score_signal(
+            session_df, pos, direction, orange, breach_distances,
+            volume_col=VOLUME_BASELINE_COLUMNS[config.volume_baseline],
+        ))
         result["signals"].append(signal)
 
         logger.info(
@@ -557,7 +631,7 @@ def detect_orbc_signals(
     if df is None or df.empty:
         return []
 
-    market_df = to_market_tz(df)
+    market_df = _prepare_market_frame(df, config)
     signals: List[Dict[str, Any]] = []
     for day in session_dates(market_df):
         session_df = market_df[market_df.index.normalize() == day]
@@ -581,7 +655,7 @@ def latest_session_state(
         return {"opening_range": None, "signals": [], "rejections": [],
                 "skip_reason": "No intraday data available.", "session_df": None, "session_date": None}
 
-    market_df = to_market_tz(df)
+    market_df = _prepare_market_frame(df, config)
     days = session_dates(market_df)
     if not days:
         return {"opening_range": None, "signals": [], "rejections": [],
@@ -713,7 +787,7 @@ def backtest_orbc(
             return {"error": f"Not enough intraday history available for {ticker}."}
         df = calculate_indicators(raw)
 
-    market_df = to_market_tz(df)
+    market_df = _prepare_market_frame(df, config)
     days = session_dates(market_df)
     if not days:
         return {"error": f"No complete sessions found in the {interval} history for {ticker}."}
