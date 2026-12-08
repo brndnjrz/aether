@@ -170,13 +170,13 @@ def trend_alignment_signal(
                 "note": "No daily moving averages available"}
     score, n = sum(ok for _, ok in checks), len(checks)
     if score == n:
-        direction, label = "bull", "All Timeframes Aligned ↑"
+        direction, label = "bull", "All Daily MAs Aligned ↑"
     elif score == 0:
-        direction, label = "bear", "All Timeframes Aligned ↓"
+        direction, label = "bear", "All Daily MAs Aligned ↓"
     elif score >= n - 1:
-        direction, label = "bull", f"{score}/{n} Timeframes Bullish"
+        direction, label = "bull", f"{score}/{n} Daily MAs Bullish"
     elif score <= 1:
-        direction, label = "bear", f"{score}/{n} Timeframes Bullish"
+        direction, label = "bear", f"{score}/{n} Daily MAs Bullish"
     else:
         direction, label = "neutral", f"{score}/{n} Mixed Alignment"
     note = " | ".join(f"{'✅' if ok else '❌'} {lbl}" for lbl, ok in checks)

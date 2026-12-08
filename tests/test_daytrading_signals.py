@@ -131,7 +131,7 @@ def test_volume_ratio_falls_back_to_rolling_without_history():
 def test_trend_all_four_above_is_aligned_up():
     out = trend_alignment_signal(110, 100, 100, 100, 100)
     assert out["direction"] == "bull"
-    assert out["value"] == "All Timeframes Aligned ↑"
+    assert out["value"] == "All Daily MAs Aligned ↑"
 
 
 def test_trend_two_of_four_is_mixed():
@@ -144,7 +144,7 @@ def test_trend_skips_missing_average_instead_of_counting_it_bearish():
     # "price below it", dragging the read bearish.
     out = trend_alignment_signal(110, 100, 100, float("nan"), 100)
     assert out["direction"] == "bull"
-    assert out["value"] == "All Timeframes Aligned ↑"
+    assert out["value"] == "All Daily MAs Aligned ↑"
     assert "200MA" in out["note"] and "skipped" in out["note"]
 
 
