@@ -5,6 +5,8 @@ Split out of pages/trading.py unchanged. Streamlit UI code; analysis logic stays
 """
 import logging
 import streamlit as st
+
+from config.settings import OPTIONS_COST_MODEL_DEFAULT
 import pandas as pd
 from ai.stock_brief import format_ai_markdown
 from ai.client import ai_available
@@ -66,7 +68,7 @@ def _render_horizon_cockpit():
         # ten minutes is a cheap price for not being misled about that.
         price_with_options = st.checkbox(
             "Price with live options quotes",
-            value=st.session_state.get("cockpit_use_options", True),
+            value=st.session_state.get("cockpit_use_options", OPTIONS_COST_MODEL_DEFAULT == "options"),
             key="cockpit_use_options",
             help=(
                 "On (default): fetches an ATM expiry ladder and prices each horizon as "

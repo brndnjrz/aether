@@ -4,7 +4,6 @@ from dotenv import load_dotenv
 load_dotenv()
 
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
-ALPHA_VANTAGE_API_KEY = os.getenv("ALPHA_VANTAGE_API_KEY", "")
 
 CLAUDE_MODEL = "claude-sonnet-4-6"
 
@@ -81,6 +80,7 @@ SP500_TICKER = "^GSPC"
 VIX_TICKER = "^VIX"
 NASDAQ_TICKER = "^IXIC"
 RUSSELL_TICKER = "^RUT"
+DOW_TICKER = "^DJI"
 
 # Fundamental scoring thresholds
 ROIC_EXCELLENT = 20

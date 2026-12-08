@@ -632,6 +632,10 @@ def _render_horizon_scoreboard(ticker: str):
         "fixed rule chain, not a score — see the expander below."
     )
 
+    # Deliberately opt-in here, unlike the Horizon Cockpit (which follows
+    # OPTIONS_COST_MODEL_DEFAULT): turning it on fetches an options chain ladder,
+    # and Model Lab must not make network calls on load. One of the page's four
+    # documented read-only exceptions.
     use_options = st.checkbox(
         "Price with live options quotes",
         value=False,

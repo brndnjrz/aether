@@ -15,7 +15,7 @@ and how a user drives it — this file is conventions, commands, and traps.
 
 ```bash
 streamlit run app.py          # run the dashboard (localhost:8501)
-pytest tests/ -q              # full suite (~540 tests), ~2 min, no network needed.
+pytest tests/ -q              # full suite (~650 tests), ~2 min, no network needed.
                                # tests/conftest.py's autouse fast_model_config shrinks
                                # models and search grids; tests marked
                                # @pytest.mark.full_models run at production settings
@@ -184,12 +184,12 @@ sqlite3 storage/journal.db "select * from activity_log"
   both discover tickers from `storage/*_accuracy.json` filenames — don't wire
   either into a page; run them via cron/launchd outside the repo. Streamlit has
   no background loop, so anything periodic has to live here.
-- **Verify "unused" before deleting.** Several confirmed-dead functions
-  (`portfolio/journal.py::get_closed_performance`, `analysis/risk.py`'s
-  portfolio-level metrics/Kelly helpers) were leftovers from the cut
-  Positions/Risk Analytics tabs, invisible until grepped for real call sites
-  across `pages/`, `analysis/`, and `tests/` — a name appearing in an
-  `__init__.py`'s `__all__` is not evidence it's used.
+- **Verify "unused" before deleting.** Grep for real call sites across
+  `pages/`, `ui/`, `analysis/`, `scripts/`, `mcp_server/` and `tests/` first; a
+  name in an `__init__.py`'s `__all__` is not evidence it's used. Example: Strategy
+  Lab's old multi-timeframe tab (`_render_mtf` and seven helpers, removed
+  2026-12-07) had zero callers outside its own chain, but `analysis/mtf_strategy.py`
+  behind it is live (the MCP `mtf_setup` tool uses it) and stays.
 
 ## Docs
 

@@ -26,7 +26,7 @@ from analysis.flag_pennant_detection import detect_flag_pennant_patterns
 from analysis.backtest import macd_bullish_cross_signal
 from analysis.backtest import simulate_trades
 from config.tz import now_et
-from config.settings import DT_DEFAULT_STOP_PCT
+from config.settings import DEFAULT_PORTFOLIO_SIZE, DEFAULT_RISK_PER_TRADE, DT_DEFAULT_STOP_PCT
 from analysis.daytrading_signals import momentum_signal
 from analysis.daytrading_signals import trend_alignment_signal
 from analysis.daytrading_signals import volume_signal
@@ -558,10 +558,10 @@ def _render_daytrading():
 
             rc1, rc2 = st.columns(2)
             with rc1:
-                port_val = st.number_input("Portfolio Size ($)", value=100_000, step=5_000, min_value=1_000, key="dt_port_val")
+                port_val = st.number_input("Portfolio Size ($)", value=DEFAULT_PORTFOLIO_SIZE, step=5_000, min_value=1_000, key="dt_port_val")
                 entry = st.number_input("Entry Price ($)", min_value=0.01, key="dt_entry")
                 stop = st.number_input("Stop Price ($)", min_value=0.01, key="dt_stop")
-                risk_pct = st.slider("Risk per Trade (%)", min_value=0.25, max_value=3.0, value=1.0, step=0.25, key="dt_risk_pct") / 100
+                risk_pct = st.slider("Risk per Trade (%)", min_value=0.25, max_value=3.0, value=DEFAULT_RISK_PER_TRADE * 100, step=0.25, key="dt_risk_pct") / 100
                 apply_regime = st.checkbox(
                     "Scale size by regime signal", value=False,
                     help="Multiplies the position size by the Bull-Bear regime signal above (0.5x-1.5x) — leans in when the regime favors the trade direction, pulls back when it doesn't.",
@@ -582,6 +582,12 @@ def _render_daytrading():
                         st.metric("Shares", shares)
                         st.metric("Position Value", f"${position_value:,.0f} ({position_pct:.1f}%)")
                         st.metric("Dollar Risk", f"${result['dollar_risk']:,.0f}")
+                        if position_pct > result["max_position_pct"]:
+                            st.warning(
+                                f"Position is {position_pct:.1f}% of the portfolio, above the "
+                                f"{result['max_position_pct']:.0f}% cap (MAX_POSITION_PCT). The stop is "
+                                "probably too tight for this size; widen it or take fewer shares."
+                            )
                         st.markdown(f"**2:1 Target:** ${result['risk_reward_2to1_target']:.2f}")
                         st.markdown(f"**3:1 Target:** ${result['risk_reward_3to1_target']:.2f}")
                         rr = (result['risk_reward_3to1_target'] - entry) / (entry - stop) if entry != stop else 0

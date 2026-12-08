@@ -120,7 +120,9 @@ def market_context() -> Dict[str, Any]:
 
         notes: List[str] = []
         markov: Dict[str, Any] = {"available": False}
-        sp = _fetch("^GSPC", "2y", "1d")
+        from config.settings import SP500_TICKER
+
+        sp = _fetch(SP500_TICKER, "2y", "1d")
         if sp is not None and not sp.empty:
             m = analyze_regime_markov(calculate_indicators(sp), "S&P 500")
             markov = {k: m.get(k) for k in ("available", "reason", "current_state", "signal", "confidence", "persistence", "n_bars")}
