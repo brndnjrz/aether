@@ -273,6 +273,8 @@ def _isolate_storage(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(settings, "STORAGE_DIR", str(root))
     monkeypatch.setattr(db, "STORAGE_DIR", str(root))
     monkeypatch.setattr(db, "DB_PATH", str(root / "journal.db"))
+    # init_db() caches "schema created" per process; each temp journal needs its own.
+    monkeypatch.setattr(db, "_initialized", False)
     # Modules that keep their own copy of the path, patched only if a test loaded them.
     for name in ("scripts.alert_sweep",):
         mod = sys.modules.get(name)
