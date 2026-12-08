@@ -30,7 +30,6 @@ from ui.shell import page_header
 
 from data.price_data import get_price_history
 from analysis.indicators import calculate_indicators
-from analysis.mtf_strategy import resample_to_4h, evaluate_setup, backtest_setup
 from analysis.orbc_strategy import (
     ORBCConfig,
     backtest_orbc,
@@ -54,198 +53,6 @@ TAPE_PROXY_NOTICE = (
     "VWAP/short structure (buyers-in-control proxy). This app has no Level 2 "
     "or order-flow data, so it is not literal absorption of passive offers."
 )
-
-
-@st.cache_data(ttl=60)
-def _load_5m(ticker: str):
-    # ttl matches the wrapper; the module cache underneath defaults to 300s.
-    df = get_price_history(ticker, period="5d", interval="5m", ttl=60)
-    if df is None or df.empty:
-        logger.debug(f"[strategy_lab] 5m load for {ticker} came back empty")
-        return None
-    logger.debug(f"[strategy_lab] 5m load for {ticker} succeeded with {len(df)} rows")
-    return calculate_indicators(df)
-
-
-@st.cache_data(ttl=300)
-def _load_30m(ticker: str):
-    df = get_price_history(ticker, period="60d", interval="30m")
-    if df is None or df.empty:
-        logger.debug(f"[strategy_lab] 30m load for {ticker} came back empty")
-        return None
-    logger.debug(f"[strategy_lab] 30m load for {ticker} succeeded with {len(df)} rows")
-    return calculate_indicators(df)
-
-
-@st.cache_data(ttl=300)
-def _load_4h(ticker: str):
-    df_1h = get_price_history(ticker, period="60d", interval="1h")
-    if df_1h is None or df_1h.empty:
-        logger.debug(f"[strategy_lab] 4h load for {ticker} came back empty (no 1h source data)")
-        return None
-    df_4h = resample_to_4h(df_1h)
-    if df_4h is None or df_4h.empty:
-        logger.debug(f"[strategy_lab] 4h load for {ticker} came back empty after resampling")
-        return None
-    logger.debug(f"[strategy_lab] 4h load for {ticker} succeeded with {len(df_4h)} rows")
-    return calculate_indicators(df_4h)
-
-
-def _stage_card(label: str, stage: dict) -> str:
-    css = "signal-bull" if stage["ok"] else "signal-neutral"
-    icon = "🟢" if stage["ok"] else "⚪"
-    value = "Confirmed" if stage["ok"] else "Not yet"
-    return f"""
-<div class="signal-card {css}">
-  <strong>{icon} {label}</strong><br>
-  <span class="signal-value">{value}</span><br>
-  <span class="signal-note">{stage['reason']}</span>
-</div>"""
-
-
-def _candlestick_row(fig: go.Figure, df: pd.DataFrame, row: int, name: str):
-    fig.add_trace(
-        go.Candlestick(
-            x=df.index, open=df["Open"], high=df["High"], low=df["Low"], close=df["Close"],
-            name=name, showlegend=False,
-        ),
-        row=row, col=1,
-    )
-
-
-def _render_scanner(ticker: str):
-    df_4h = _load_4h(ticker)
-    df_30m = _load_30m(ticker)
-    df_5m = _load_5m(ticker)
-
-    if df_4h is None or df_30m is None or df_5m is None:
-        logger.warning(
-            f"[strategy_lab] Scanner blocked for {ticker}: missing data "
-            f"(4h={'ok' if df_4h is not None else 'missing'}, "
-            f"30m={'ok' if df_30m is not None else 'missing'}, "
-            f"5m={'ok' if df_5m is not None else 'missing'})"
-        )
-        st.warning(f"Not enough intraday data available for {ticker} yet.")
-        return
-
-    setup = evaluate_setup(df_4h, df_30m, df_5m)
-
-    st.caption(TAPE_PROXY_NOTICE)
-
-    cols = st.columns(4)
-    for col, (label, key) in zip(cols, [
-        ("4H Trend", "trend_4h"),
-        ("30m Pullback", "pullback_30m"),
-        ("5m Structure Shift", "structure_shift_5m"),
-        ("Tape Proxy", "tape_proxy_5m"),
-    ]):
-        col.markdown(_stage_card(label, setup[key]), unsafe_allow_html=True)
-
-    theme = "plotly_dark" if st.context.theme.type == "dark" else "plotly_white"
-    fig = make_subplots(rows=3, cols=1, subplot_titles=("4-Hour", "30-Minute", "5-Minute"), vertical_spacing=0.08)
-    _candlestick_row(fig, df_4h.tail(60), 1, "4H")
-    _candlestick_row(fig, df_30m.tail(80), 2, "30m")
-    _candlestick_row(fig, df_5m.tail(120), 3, "5m")
-
-    if setup["setup_valid"]:
-        for price, label, color in [
-            (setup["entry_price"], "Entry", "#2196f3"),
-            (setup["target_price"], "Target (VAP proxy)", "#26a69a"),
-            (setup["stop_price"], "Stop (swing low)", "#ef5350"),
-        ]:
-            fig.add_hline(y=price, row=3, col=1, line_dash="dot", line_color=color,
-                           annotation_text=f"{label} {price:.2f}", annotation_position="right")
-
-    fig.update_layout(template=theme, height=800, margin=dict(l=0, r=0, t=40, b=0), xaxis_rangeslider_visible=False)
-    fig.update_xaxes(rangeslider_visible=False)
-    st.plotly_chart(fig, width="stretch")
-
-    st.markdown("---")
-    if setup["setup_valid"]:
-        rr = setup["rr_ratio"]
-        logger.info(
-            f"[strategy_lab] Setup confirmed for {ticker}: entry={setup['entry_price']:.2f} "
-            f"target={setup['target_price']:.2f} stop={setup['stop_price']:.2f} rr={rr:.2f}"
-        )
-        st.success(
-            f"**Setup confirmed** — Entry {setup['entry_price']:.2f} · "
-            f"Target {setup['target_price']:.2f} · Stop {setup['stop_price']:.2f} · R:R {rr:.2f}"
-        )
-        if setup.get("target_is_vwap_fallback"):
-            st.caption("No distinct high-volume node found above entry — target fell back to session VWAP.")
-        if st.button(f"Log this {ticker} setup", key="log_setup_btn"):
-            logger.info(f"[strategy_lab] 'Log this setup' button pressed for {ticker}")
-            log_activity("strategy_lab_setup", ticker, setup)
-            logger.info(f"[strategy_lab] Setup for {ticker} logged to activity log")
-            st.toast("Setup logged.")
-    else:
-        st.info("Setup not confirmed yet — waiting on the checklist above.")
-
-
-def _render_backtest(ticker: str):
-    st.caption(
-        "Intraday history is limited by the data provider to roughly the trailing "
-        "60 days. The backtest window below reflects what was actually fetched, "
-        "bounded by the shortest of the 4H/30m/5m series."
-    )
-    st.caption(TAPE_PROXY_NOTICE)
-    if st.button(f"Run backtest on {ticker}", key="run_backtest_btn"):
-        logger.info(f"[strategy_lab] 'Run backtest' button pressed for {ticker}")
-        with st.spinner(f"Scanning {ticker} history for setups..."):
-            result = backtest_setup(ticker)
-
-        if result.get("error"):
-            logger.warning(f"[strategy_lab] Backtest for {ticker} returned an error: {result['error']}")
-            st.warning(result["error"])
-            return
-
-        logger.info(
-            f"[strategy_lab] Backtest for {ticker} completed: "
-            f"num_trades={result['num_trades']} win_rate={result['win_rate']:.1f}% "
-            f"avg_rr={result['avg_rr']:.2f} total_return_pct={result['total_return_pct']:+.1f}%"
-        )
-
-        st.caption(f"Window: {result['window_start']:%Y-%m-%d %H:%M} → {result['window_end']:%Y-%m-%d %H:%M}")
-
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Trades", result["num_trades"])
-        c2.metric("Win Rate", f"{result['win_rate']:.1f}%")
-        c3.metric("Avg R:R", f"{result['avg_rr']:.2f}")
-        c4.metric("Total Return", f"{result['total_return_pct']:+.1f}%")
-
-        if result["num_trades"] == 0:
-            st.info("No qualifying setups fired in the available history.")
-            return
-
-        st.line_chart(result["equity_curve"])
-
-        trades_df = pd.DataFrame([
-            {
-                "Entry Date": t["entry_date"],
-                "Entry": t["entry_price"],
-                "Stop": t["stop_price"],
-                "Target": t["target_price"],
-                "Exit": t["exit_price"],
-                "Exit Reason": t["exit_reason"],
-                "Return %": t["return_pct"],
-                "Bars Held": t["holding_period_bars"],
-                "R:R": t["rr_ratio"],
-            }
-            for t in result["trades"]
-        ])
-        st.dataframe(trades_df, hide_index=True, width="stretch")
-
-
-def _render_mtf(ticker: str):
-    st.markdown(
-        "4H trend → 30m pullback into a demand zone → 5m structure shift → "
-        "tape confirmation → entry targeting the VAP with a stop at the swing low."
-    )
-    sub_scan, sub_backtest = st.tabs(["Live Scanner", "Backtest"])
-    with sub_scan:
-        _render_scanner(ticker)
-    with sub_backtest:
-        _render_backtest(ticker)
 
 
 _DIRECTION_ICONS = {"bullish": "🟢", "bearish": "🔴", "neutral": "⚪"}
@@ -379,6 +186,18 @@ ORBC_TARGET_LABELS = {
 }
 
 
+@st.cache_data(ttl=1800)
+def _orbc_history(ticker: str, interval: str):
+    # 60 days of bars barely change minute to minute; refetch every 30 minutes.
+    return get_price_history(ticker, period="60d", interval=interval, ttl=1800)
+
+
+@st.cache_data(ttl=60)
+def _orbc_recent(ticker: str, interval: str):
+    # The last few sessions, refreshed every minute for the live scanner.
+    return get_price_history(ticker, period="5d", interval=interval, ttl=60)
+
+
 @st.cache_data(ttl=60)
 def _load_orbc_intraday(ticker: str, interval: str):
     """
@@ -386,11 +205,17 @@ def _load_orbc_intraday(ticker: str, interval: str):
     feeds the live scanner so ATR/VWAP/vol_sma_20 are fully warmed up rather
     than NaN for the first 20 bars of the session (which would silently skip
     every filter on today's signal).
+
+    Built from a 30-minute-cached 60-day history plus a 60-second-cached 5-day
+    tail (newer rows win), instead of re-downloading all 60 days every minute.
     """
-    df = get_price_history(ticker, period="60d", interval=interval, ttl=60)
-    if df is None or df.empty:
+    frames = [f for f in (_orbc_history(ticker, interval), _orbc_recent(ticker, interval))
+              if f is not None and not f.empty]
+    if not frames:
         logger.debug(f"[strategy_lab] ORBC {interval} load for {ticker} came back empty")
         return None
+    df = pd.concat(frames)
+    df = df[~df.index.duplicated(keep="last")].sort_index()
     logger.debug(f"[strategy_lab] ORBC {interval} load for {ticker}: {len(df)} rows")
     return calculate_indicators(df)
 
@@ -870,10 +695,10 @@ def render():
         logger.info(f"[strategy_lab] Ticker changed to {ticker}; loading Strategy Lab data")
         st.session_state["_strategy_lab_last_ticker"] = ticker
 
-    tab_orbc, tab_mtf = st.tabs(["ORBC (Opening Range)", "Intraday Predictions"])
+    tab_orbc, tab_intraday = st.tabs(["ORBC (Opening Range)", "Intraday Predictions"])
     with tab_orbc:
         _render_orbc(ticker)
-    with tab_mtf:
+    with tab_intraday:
         _render_intraday_predictions_reference(ticker)
 
     st.markdown("---")
