@@ -92,8 +92,13 @@ def calculate_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
     # ── ADX (14) ─────────────────────────────────────────────────────────
     try:
+        # Wilder's directional movement: up-move = high - high[1],
+        # down-move = low[1] - low. The down-move was computed as low - low[1]
+        # until 2026-12-07, so -DM registered when lows ROSE and ADX/-DI were
+        # wrong. Models trained before then used the buggy values; see
+        # ml_prediction.FEATURE_VERSION and intraday_prediction.FEATURE_NORM_VERSION.
         high_diff = out["High"].diff()
-        low_diff = out["Low"].diff()
+        low_diff = -out["Low"].diff()
         plus_dm = np.where((high_diff > low_diff) & (high_diff > 0), high_diff, 0.0)
         minus_dm = np.where((low_diff > high_diff) & (low_diff > 0), low_diff, 0.0)
 

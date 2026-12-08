@@ -145,6 +145,13 @@ from data.feature_engineering import (
 
 logger = logging.getLogger(__name__)
 
+# Bump whenever an input feature's values change so that a saved daily model's
+# learned splits no longer apply. predict() refuses a model saved under an older
+# version instead of silently mispredicting. v2 (2026-12-07): ADX -DM fix in
+# analysis/indicators.py changes adx_norm. Models saved before then carry no
+# feature_version and read as v1.
+FEATURE_VERSION: int = 2
+
 # ── Storage paths ─────────────────────────────────────────────────────────────
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -1366,7 +1373,7 @@ def _build_meta_model(
         X_meta = build_meta_features(X_dir_18.iloc[pos], prob)
         meta_labels = build_meta_labels(prob, y_true)
 
-        evaluation = evaluate_meta_model(X_meta, meta_labels, gap=horizon_days)
+        evaluation = evaluate_meta_model(X_meta, meta_labels, gap=horizon_days, y_true_binary=y_true)
         out["evaluation"] = evaluation
 
         if evaluation["usable"]:
@@ -1778,6 +1785,7 @@ def train_model(
         # Also persist the accuracy metrics so predict() can load them without retraining
         acc_record = {
             "ticker": ticker,
+            "feature_version": FEATURE_VERSION,
             "directional_accuracy": wf["mean_directional_accuracy"],
             "accuracy_std": wf["std_directional_accuracy"],
             "mean_auc": wf["mean_auc"],
@@ -2027,6 +2035,19 @@ def predict(
 
     # ── Load the trained model's metadata (horizon/threshold/hyperparams) ─────
     metadata = _load_model_metadata(ticker)
+    saved_feature_version = int(metadata.get("feature_version") or 1)
+    if saved_feature_version < FEATURE_VERSION:
+        logger.warning(
+            "predict: %s daily model is feature v%d (need v%d) — refusing; retrain it",
+            ticker, saved_feature_version, FEATURE_VERSION,
+        )
+        result["error"] = (
+            f"The saved daily model for {ticker} was trained on feature v{saved_feature_version}; "
+            f"this build computes v{FEATURE_VERSION} (ADX fix, 2026-12-07). Retrain it — its "
+            "current signals are not valid."
+        )
+        result["needs_retrain"] = True
+        return result
     horizon_days = metadata["horizon_days"]
     neutral_threshold = metadata["neutral_threshold"]
     result["horizon_days"] = horizon_days

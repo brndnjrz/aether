@@ -159,8 +159,9 @@ _MIN_SEARCH_ACCURACY: float = 0.50
 # existing model's learned splits invalid. predict_intraday() refuses to load a
 # model saved under an older value rather than silently mispredicting against
 # z-scores it was never fitted on. v2: normalize before neutral-filtering, so
-# training and inference share one reference population.
-FEATURE_NORM_VERSION: int = 2
+# training and inference share one reference population. v3 (2026-12-07): ADX
+# -DM fix in analysis/indicators.py changes adx_norm.
+FEATURE_NORM_VERSION: int = 3
 
 # Feature list for intraday models. Independent of feature_engineering's
 # FEATURE_NAMES, which must stay frozen for daily model compatibility.

@@ -355,8 +355,7 @@ def flag_pennant(ticker: str, interval: str = "1d", min_confidence: float = 60.0
             "patterns_total": len(res.get("patterns") or []),
             "rejected_total": len(rejected),
             "rejected_by_reason": reasons,
-        }, ["Finished bars only. Breakouts can't fire before the pole tip swing is confirmed.",
-            "The trend filter uses ADX, which has a known -DM formula bug (see Where-I-Left-Off)."])
+        }, ["Finished bars only. Breakouts can't fire before the pole tip swing is confirmed."])
 
     return _safe("flag_pennant", run, t)
 
