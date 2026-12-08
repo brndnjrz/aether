@@ -116,7 +116,7 @@ def test_daytrading_signals_happy_path(offline):
 
 def test_daytrading_signals_drops_forming_bar(monkeypatch):
     monkeypatch.setattr(tools, "_fetch", _fake_fetch)
-    hist = _fake_fetch("SPY", "5d", "5m")
+    hist = _fake_fetch("SPY", "1mo", "5m")
     # "Now" is 2 minutes into the last 5m bar, so that bar is still forming.
     now = pd.Timestamp(hist.index[-1]) + pd.Timedelta(minutes=2)
     monkeypatch.setattr(tools, "_now", lambda: now)

@@ -185,7 +185,9 @@ def daytrading_signals(ticker: str, interval: str = "5m", use_forming_bar: bool 
     t = _norm_ticker(ticker)
 
     def run() -> Dict[str, Any]:
-        from analysis.daytrading_signals import momentum_signal, trend_alignment_signal, volume_signal, vwap_signal
+        from analysis.daytrading_signals import (
+            add_volume_baseline, momentum_signal, trend_alignment_signal, volume_ratio_for_card, volume_signal, vwap_signal,
+        )
         from analysis.indicators import calculate_indicators
         from data.price_data import drop_incomplete_bars, latest_session
 
@@ -198,13 +200,14 @@ def daytrading_signals(ticker: str, interval: str = "5m", use_forming_bar: bool 
         daily = calculate_indicators(daily_raw)
         last_d = daily.iloc[-1]
 
-        # Same warm-up as the page: 5 sessions of indicators, then today's bars.
-        intra_raw = _fetch(t, "5d", interval)
+        # Same as the page: about a month for indicator warm-up and the
+        # time-of-day volume baseline, then today's finished bars.
+        intra_raw = _fetch(t, "7d" if interval == "1m" else "1mo", interval)
         notes: List[str] = []
         sig_row = None
         bar_time = None
         if intra_raw is not None and not intra_raw.empty:
-            intra = calculate_indicators(intra_raw)
+            intra = add_volume_baseline(calculate_indicators(intra_raw))
             if not use_forming_bar:
                 intra = drop_incomplete_bars(intra, interval, now=_now())
             intra = latest_session(intra) if intra is not None and not intra.empty else intra
@@ -221,7 +224,8 @@ def daytrading_signals(ticker: str, interval: str = "5m", use_forming_bar: bool 
             "vwap": vwap_signal(price, sig_row.get("VWAP")),
             "momentum": momentum_signal(price, sig_row.get("RSI"), sig_row.get("MACD"),
                                         sig_row.get("MACD_signal"), sig_row.get("EMA_20")),
-            "volume": volume_signal(sig_row.get("vol_ratio")),
+            "volume": volume_signal(volume_ratio_for_card(sig_row)["ratio"], sig_row.get("Open"),
+                                    sig_row.get("Close"), volume_ratio_for_card(sig_row)["baseline"]),
             "trend_alignment": trend_alignment_signal(price, last_d.get("SMA_20"), last_d.get("SMA_50"),
                                                       last_d.get("SMA_200"), last_d.get("EMA_50")),
         }
@@ -249,10 +253,14 @@ def orbc_scan(ticker: str = "SPY", interval: str = "5m") -> Dict[str, Any]:
     def run() -> Dict[str, Any]:
         from analysis.indicators import calculate_indicators
         from analysis.orbc_strategy import ORBCConfig, latest_session_state
+        from data.price_data import drop_incomplete_bars
 
         raw = _fetch(t, "60d", interval)
         if raw is None or raw.empty:
             return _envelope("orbc_scan", t, {"error": f"No {interval} intraday data for {t}."})
+        raw = drop_incomplete_bars(raw, interval, now=_now())
+        if raw is None or raw.empty:
+            return _envelope("orbc_scan", t, {"error": f"No finished {interval} bars for {t} yet."})
         config = ORBCConfig()
         state = latest_session_state(calculate_indicators(raw), config)
         rejections = state.get("rejections") or []
@@ -275,7 +283,7 @@ def orbc_scan(ticker: str = "SPY", interval: str = "5m") -> Dict[str, Any]:
                 "require_atr": config.require_atr,
             },
         }, ["Signals need a 2nd consecutive close outside the opening range before the entry cutoff.",
-            "Live scan: the latest bar may still be forming, as on the Strategy Lab scanner."])
+            "Finished bars only, like the Strategy Lab scanner."])
 
     return _safe("orbc_scan", run, t)
 

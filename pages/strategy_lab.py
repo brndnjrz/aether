@@ -661,6 +661,14 @@ def _render_orbc_scanner(ticker: str, config: ORBCConfig, interval: str):
         st.warning(f"No {interval} intraday data available for {ticker}.")
         return
 
+    # Finished bars only: a still-forming bar's "close" can confirm a breakout
+    # and then finish back inside the range. Same rule as every model path.
+    from data.price_data import drop_incomplete_bars
+    df = drop_incomplete_bars(df, interval)
+    if df is None or df.empty:
+        st.info("No finished bars yet for this session.")
+        return
+
     state = latest_session_state(df, config)
     session_df = state.get("session_df")
     orange = state.get("opening_range")

@@ -74,12 +74,56 @@ def test_momentum_with_nothing_available_is_neutral():
 @pytest.mark.parametrize("ratio, direction", [
     (DT_VOL_STRONG_RATIO + 0.1, "bull"),
     (DT_VOL_ABOVE_AVG_RATIO + 0.1, "bull"),
-    (DT_VOL_LOW_RATIO - 0.1, "bear"),
+    (DT_VOL_LOW_RATIO - 0.1, "neutral"),
     (1.0, "neutral"),
     (float("nan"), "neutral"),
 ])
-def test_volume_bands(ratio, direction):
-    assert volume_signal(ratio)["direction"] == direction
+def test_volume_bands_on_a_rising_bar(ratio, direction):
+    assert volume_signal(ratio, bar_open=100, bar_close=101)["direction"] == direction
+
+
+def test_heavy_volume_on_a_falling_bar_is_bearish():
+    out = volume_signal(DT_VOL_STRONG_RATIO + 1, bar_open=101, bar_close=100)
+    assert out["direction"] == "bear"
+    assert "sellers" in out["note"]
+
+
+def test_heavy_volume_without_bar_direction_is_neutral():
+    assert volume_signal(DT_VOL_STRONG_RATIO + 1)["direction"] == "neutral"
+    assert volume_signal(DT_VOL_STRONG_RATIO + 1, bar_open=100, bar_close=100)["direction"] == "neutral"
+
+
+def test_thin_volume_is_not_bearish():
+    assert volume_signal(DT_VOL_LOW_RATIO - 0.1, bar_open=101, bar_close=100)["direction"] == "neutral"
+
+
+def test_volume_value_names_its_baseline():
+    assert volume_signal(1.2, baseline="same-time avg")["value"] == "1.2x same-time avg"
+
+
+def test_closing_bar_is_normal_against_its_own_time_of_day():
+    """The last bar of every session is the busiest; same-time baseline must not call it a surge."""
+    from analysis.daytrading_signals import add_volume_baseline, volume_ratio_for_card
+    from tests.conftest import make_intraday_history
+
+    df = make_intraday_history(n_sessions=15, bars_per_session=78, interval_minutes=5)
+    df["Volume"] = 1_000_000
+    closing = df.index.strftime("%H:%M") == df.index[77].strftime("%H:%M")
+    df.loc[closing, "Volume"] = 5_000_000  # every session's last bar is 5x the rest
+    from analysis.indicators import calculate_indicators
+
+    out = add_volume_baseline(calculate_indicators(df))
+    last = out.iloc[-1]
+    assert last["vol_ratio"] > 2           # the old 20-bar ratio calls it a surge
+    pick = volume_ratio_for_card(last)
+    assert pick["baseline"] == "same-time avg"
+    assert abs(pick["ratio"] - 1.0) < 1e-9  # against its own clock time it's normal
+
+
+def test_volume_ratio_falls_back_to_rolling_without_history():
+    from analysis.daytrading_signals import volume_ratio_for_card
+
+    assert volume_ratio_for_card({"vol_tod_ratio": float("nan"), "vol_ratio": 1.7}) == {"ratio": 1.7, "baseline": "20-bar avg"}
 
 
 # ── Trend alignment ──────────────────────────────────────────────────────────

@@ -9,7 +9,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import pandas as pd
 import numpy as np
-from data.price_data import get_price_history, latest_session
+from data.price_data import drop_incomplete_bars, get_price_history, latest_session
 from analysis.indicators import calculate_indicators
 from data.macro_data import get_vix_data
 from data.macro_data import get_sp500_regime
@@ -31,31 +31,41 @@ from analysis.daytrading_signals import momentum_signal
 from analysis.daytrading_signals import trend_alignment_signal
 from analysis.daytrading_signals import volume_signal
 from analysis.daytrading_signals import vwap_signal
+from analysis.daytrading_signals import add_volume_baseline
+from analysis.daytrading_signals import volume_ratio_for_card
 from portfolio.activity_log import log_activity
 from ui.trading.common import _market_status, _signal_html
 from ui.trading.predictions_daily import _render_signal_weights, _today_key
 
 logger = logging.getLogger(__name__)
 
+def _last_sessions(df: pd.DataFrame, n: int) -> pd.DataFrame:
+    """Rows from the last `n` New York calendar dates in `df`."""
+    if df is None or df.empty:
+        return df
+    dates = pd.DatetimeIndex(df.index).normalize()
+    keep = sorted(set(dates))[-n:]
+    return df[dates.isin(keep)]
+
+
 @st.cache_data(ttl=60)
 def _load_intraday(ticker: str, interval: str):
-    # Indicators are computed over 5 sessions, then trimmed to the latest one
-    # for display. Fetching only today's session (period="1d") left RSI-14,
-    # MACD and vol_sma_20 NaN until 14-20 bars into the day — on 15m bars the
-    # Momentum card read n/a until ~12:45 ET and Volume until ~14:15 ET,
-    # exactly the hours this page is used. Everything downstream (opening
-    # range, chart, patterns) still expects today's bars only, hence the trim.
-    multi_session = interval in ("5m", "15m")
-    period = "5d"
+    # About a month of bars, for two reasons:
+    # - Indicators warm up on prior sessions. Fetching only today's session
+    #   left RSI-14, MACD and vol_sma_20 NaN until 14-20 bars into the day.
+    # - The Volume card compares each bar with the same clock time over the
+    #   previous 10 sessions (add_volume_baseline). Against the last 20 bars,
+    #   the opening and closing bars always read as huge surges.
+    # Then the frame is trimmed for display: today's session on 5m/15m (as
+    # before), the last 5 sessions on 30m/1h (what period="5d" used to show).
     # ttl=60 to match this wrapper. get_price_history keeps its own 300s
     # module cache, so without it a 60s refresh kept returning 5-minute-old bars.
-    df = get_price_history(ticker, period=period, interval=interval, ttl=60)
+    df = get_price_history(ticker, period="1mo", interval=interval, ttl=60)
     if df is None or df.empty:
         logger.debug(f"[trading] Intraday load for {ticker} ({interval}) came back empty")
         return df
-    df = calculate_indicators(df)
-    if multi_session:
-        df = latest_session(df)
+    df = add_volume_baseline(calculate_indicators(df))
+    df = latest_session(df) if interval in ("5m", "15m") else _last_sessions(df, 5)
     logger.debug(f"[trading] Intraday load for {ticker} ({interval}) succeeded with {len(df)} rows")
     return df
 
@@ -149,12 +159,23 @@ def _render_daytrading():
     has_intraday = intraday is not None and not intraday.empty
     last_d = daily.iloc[-1]
     prev_d = daily.iloc[-2] if len(daily) > 1 else last_d
-    sig_row = intraday.iloc[-1] if has_intraday else last_d
+    # Signals read finished bars only, like every model path. The chart below
+    # still shows the bar that is forming. Early in a session the only bar may
+    # still be forming; then the cards fall back to the daily bar.
+    finished = drop_incomplete_bars(intraday, interval) if has_intraday else None
+    has_finished = finished is not None and not finished.empty
+    sig_row = finished.iloc[-1] if has_finished else last_d
+    signal_bar_label = (
+        pd.Timestamp(finished.index[-1]).strftime("%I:%M %p ET") if has_finished else "the daily bar"
+    )
     current_price = float(sig_row["Close"])
 
     st.markdown("### Signals")
     st.caption(
-        f"VWAP / Momentum / Volume read from the {interval} bar (session-anchored VWAP)."
+        f"VWAP / Momentum / Volume read from the last finished {interval} bar ({signal_bar_label}; "
+        "session-anchored VWAP). The chart also shows the bar still forming."
+        if has_finished else
+        f"VWAP / Momentum / Volume read from the daily bar — the first {interval} bar of the session hasn't finished yet."
         if has_intraday else
         "VWAP / Momentum / Volume read from the daily bar — no intraday data available for this ticker/interval."
     )
@@ -167,7 +188,10 @@ def _render_daytrading():
             current_price, sig_row.get("RSI"), sig_row.get("MACD"),
             sig_row.get("MACD_signal"), sig_row.get("EMA_20"),
         )),
-        (sig3, "Volume", volume_signal(sig_row.get("vol_ratio"))),
+        (sig3, "Volume", volume_signal(
+            volume_ratio_for_card(sig_row)["ratio"], sig_row.get("Open"), sig_row.get("Close"),
+            volume_ratio_for_card(sig_row)["baseline"],
+        )),
         (sig4, "Trend Alignment", trend_alignment_signal(
             current_price, last_d.get("SMA_20"), last_d.get("SMA_50"),
             last_d.get("SMA_200"), last_d.get("EMA_50"),
@@ -185,19 +209,23 @@ def _render_daytrading():
     ta_dir, ta_note = ta_card["direction"], ta_card["note"]
     st.caption("Trend Alignment always compares against daily MAs — it's the swing-trend backdrop regardless of the intraday interval selected above.")
 
-    pattern_df = intraday if has_intraday else daily
+    pattern_df = finished if has_finished else daily
     pattern = detect_candlestick_pattern(pattern_df)
     if pattern:
         sig5.markdown(_signal_html("Candlestick Pattern", pattern["name"], pattern["note"], pattern["direction"]), unsafe_allow_html=True)
     else:
-        sig5.markdown(_signal_html("Candlestick Pattern", "No Clear Pattern", "No Doji/Engulfing/Inside Bar/NR4 on the current bar", "neutral"), unsafe_allow_html=True)
+        sig5.markdown(_signal_html("Candlestick Pattern", "No Clear Pattern", "No Doji/Engulfing/Inside Bar/NR4 on the last finished bar", "neutral"), unsafe_allow_html=True)
 
     st.markdown("---")
     st.markdown("### Intraday Chart")
 
     chart_df = intraday if has_intraday else daily.tail(60)
-    trendlines = detect_recent_trendlines(chart_df)
-    swings = detect_swing_points(chart_df)
+    # Lines, swings and patterns are detected on finished bars only; the forming
+    # bar is drawn but never feeds a detection. Finished bars are a prefix of
+    # chart_df, so positional indices (flag zones) still line up with the chart.
+    detect_df = finished if has_finished else chart_df
+    trendlines = detect_recent_trendlines(detect_df)
+    swings = detect_swing_points(detect_df)
 
     st.markdown("### Chart Patterns")
     conf_col, _ = st.columns([1, 3])
@@ -207,7 +235,7 @@ def _render_daytrading():
             key="dt_flag_confidence_threshold",
             help="Minimum confidence score (0-100) for a detected continuation pattern to be shown.",
         )
-    flag_result = detect_flag_pennant_patterns(chart_df, min_confidence=float(flag_confidence_threshold))
+    flag_result = detect_flag_pennant_patterns(detect_df, min_confidence=float(flag_confidence_threshold))
     flag_patterns = flag_result["patterns"]
     latest_flag_pattern = flag_result["latest_pattern"]
 
