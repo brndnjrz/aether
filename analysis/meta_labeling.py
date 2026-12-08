@@ -155,9 +155,16 @@ def evaluate_meta_model(
     n_splits: int = 5,
     gap: int = 5,
     thresholds: Optional[List[float]] = None,
+    y_true_binary: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """
     Walk-forward evaluation of the meta filter against taking every signal.
+
+    When `y_true_binary` (the market direction, 0/1, aligned with X_meta) is
+    given, the filter must also beat the majority-class baseline: always
+    predicting the more common direction, measured on the same out-of-sample
+    rows. Beating "take every signal" alone let a filter pass at 56.4%
+    precision while a constant guess scored 67.2% (Known-Issues #0).
 
     The comparison is the whole point, so it is built into the return rather than
     left to the caller: `base_precision` is what you get by acting on every
@@ -172,8 +179,8 @@ def evaluate_meta_model(
     """
     thresholds = thresholds or [0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70]
     out: Dict[str, Any] = {
-        "n": int(len(X_meta)), "base_precision": None, "by_threshold": [],
-        "best": None, "usable": False, "reason": None,
+        "n": int(len(X_meta)), "base_precision": None, "majority_baseline": None,
+        "by_threshold": [], "best": None, "usable": False, "reason": None,
     }
 
     if len(X_meta) < MIN_META_SAMPLES:
@@ -197,6 +204,7 @@ def evaluate_meta_model(
 
     oos_prob: List[np.ndarray] = []
     oos_label: List[np.ndarray] = []
+    oos_idx: List[np.ndarray] = []
     for train_idx, val_idx in tscv.split(X_arr):
         y_tr, y_val = labels[train_idx], labels[val_idx]
         if len(np.unique(y_tr)) < 2 or len(val_idx) < 10:
@@ -205,6 +213,7 @@ def evaluate_meta_model(
         model.fit(X_arr[train_idx], y_tr)
         oos_prob.append(model.predict_proba(X_arr[val_idx])[:, 1])
         oos_label.append(y_val)
+        oos_idx.append(val_idx)
 
     if not oos_prob:
         out["reason"] = "Walk-forward produced no usable folds — need more history."
@@ -214,6 +223,13 @@ def evaluate_meta_model(
     label = np.concatenate(oos_label)
     base = float(label.mean())
     out["base_precision"] = round(base, 4)
+
+    majority: Optional[float] = None
+    if y_true_binary is not None:
+        direction = np.asarray(y_true_binary).astype(int)[np.concatenate(oos_idx)]
+        bull_share = float((direction == 1).mean())
+        majority = max(bull_share, 1.0 - bull_share)
+        out["majority_baseline"] = round(majority, 4)
 
     rows = []
     for t in thresholds:
@@ -255,11 +271,24 @@ def evaluate_meta_model(
         )
         return out
 
+    if majority is not None and best["precision"] < majority + MIN_PRECISION_GAIN:
+        out["reason"] = (
+            f"Best filtered precision is {best['precision']:.1%}, which beats taking every "
+            f"signal ({base:.1%}) but not always guessing the more common direction "
+            f"({majority:.1%}) by the {MIN_PRECISION_GAIN:.0%} needed. Improving on a "
+            "model that loses to a constant guess is not an edge."
+        )
+        return out
+
     out["usable"] = True
+    vs_majority = (
+        f" and {best['precision'] - majority:+.1%} over the {majority:.1%} always-one-way baseline"
+        if majority is not None else ""
+    )
     out["reason"] = (
         f"At threshold {best['threshold']:.2f}: {best['precision']:.1%} precision on "
         f"{best['coverage']:.0%} of signals, versus {base:.1%} taking all of them "
-        f"({best['gain']:+.1%}). Fewer trades, better ones."
+        f"({best['gain']:+.1%}){vs_majority}. Fewer trades, better ones."
     )
     return out
 
