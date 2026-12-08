@@ -125,15 +125,13 @@ def render_sidebar() -> None:
 # ── Market tape ───────────────────────────────────────────────────────────
 
 def _session_state_label() -> tuple:
-    now = now_et()
-    if now.weekday() >= 5:
-        return "CLOSED", "closed"
-    minutes = now.hour * 60 + now.minute
-    if minutes < 570:
-        return "PRE-MARKET", "pre"
-    if minutes < 960:
-        return "OPEN", "open"
-    return "AFTER-HOURS", "pre"
+    """Label and CSS class for the tape. Knows NYSE holidays and 1 PM early closes."""
+    from config.market_calendar import session_state
+
+    s = session_state(now_et())
+    label = s["state"] if not s["reason"] or s["reason"] == "Weekend" else f"{s['state']} · {s['reason']}"
+    css = {"OPEN": "open", "CLOSED": "closed"}.get(s["state"], "pre")
+    return label, css
 
 
 def _tape_item(label: str, value: str, chg: Optional[float], suffix: str = "%") -> str:

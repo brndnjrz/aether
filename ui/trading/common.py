@@ -68,15 +68,14 @@ CONFIDENCE_COLORS = {"HIGH": "#26a69a", "MODERATE": "#ff9800", "LOW": "#9e9e9e"}
 # ══════════════════════════════════════════════════════════════════════════
 
 def _market_status() -> str:
-    now = now_et()
-    if now.weekday() >= 5:
-        return "MARKET CLOSED (WEEKEND)"
-    total = now.hour * 60 + now.minute
-    if total < 570:
-        return "PRE-MARKET"
-    if total <= 960:
-        return "MARKET OPEN"
-    return "AFTER-HOURS"
+    """Status banner text. Knows NYSE holidays and 1 PM early closes; 16:00 is after hours."""
+    from config.market_calendar import session_state
+
+    s = session_state(now_et())
+    if s["state"] == "CLOSED":
+        return f"MARKET CLOSED ({s['reason'].upper()})"
+    base = "MARKET OPEN" if s["state"] == "OPEN" else s["state"]
+    return base if not s["reason"] else f"{base} ({s['reason'].upper()})"
 
 
 def _signal_html(label: str, value: str, interpretation: str, direction: str) -> str:

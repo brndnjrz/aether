@@ -96,7 +96,7 @@ def _render_daytrading():
     st.subheader("Day Trading Dashboard")
 
     status = _market_status()
-    status_class = "aeth-status-open" if status == "MARKET OPEN" else "aeth-status-closed"
+    status_class = "aeth-status-open" if status.startswith("MARKET OPEN") else "aeth-status-closed"
     try:
         vix_data = get_vix_data()
         vix_val = vix_data.get("current")
