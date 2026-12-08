@@ -4,7 +4,6 @@ Shared constants and small helpers for the Trading Desk sections.
 Split out of pages/trading.py unchanged. Streamlit UI code; analysis logic stays in analysis/.
 """
 import logging
-from pathlib import Path
 from config.tz import now_et
 
 logger = logging.getLogger(__name__)
@@ -29,9 +28,10 @@ except Exception:
     logger.debug("[trading] News sentiment module unavailable — News tab disabled")
 
 
-# ui/trading/common.py -> repo root is three levels up.
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-STORAGE_DIR = _PROJECT_ROOT / "storage"
+# Model file locations come from analysis.ml_prediction's path helpers
+# (_xgb_path, _rf_path, _meta_path), the single source of truth for the storage
+# layout. This module used to keep its own copy of the storage path, which the
+# test isolation fixtures could not redirect.
 
 FEATURE_DISPLAY_NAMES = {
     "rsi_norm":        "RSI-14 (Normalized)",

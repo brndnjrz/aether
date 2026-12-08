@@ -18,7 +18,6 @@ from portfolio.activity_log import log_activity
 from ui.trading.common import (
     FEATURE_DISPLAY_NAMES,
     SIGNAL_CONFIG,
-    STORAGE_DIR,
     _ML_AVAILABLE,
     check_all_retrain_triggers,
     evaluate_model,
@@ -34,15 +33,18 @@ logger = logging.getLogger(__name__)
 # ══════════════════════════════════════════════════════════════════════════
 
 def _model_exists(ticker: str) -> bool:
-    xgb_ok = (STORAGE_DIR / f"{ticker.upper()}_xgb.pkl").exists()
-    rf_ok = (STORAGE_DIR / f"{ticker.upper()}_rf.pkl").exists()
-    return xgb_ok and rf_ok
+    from analysis.ml_prediction import _rf_path, _xgb_path
+
+    return _xgb_path(ticker).exists() and _rf_path(ticker).exists()
 
 
 def _trained_at_str(ticker: str) -> str | None:
-    acc_path = STORAGE_DIR / f"{ticker.upper()}_accuracy.json"
+    import analysis.ml_prediction as mp
+
+    # Read the storage dir at call time (not import time) so it follows mp's setting.
+    acc_path = mp._STORAGE_DIR / f"{ticker.upper()}_accuracy.json"
     if not acc_path.exists():
-        xgb_path = STORAGE_DIR / f"{ticker.upper()}_xgb.pkl"
+        xgb_path = mp._xgb_path(ticker)
         if not xgb_path.exists():
             return None
         try:
