@@ -31,3 +31,6 @@ storage/*
 # ── Personal/local-only docs — kept on disk, never pushed ─────────────────────
 docs/MONOREPO_EXTRACTION.md
 docs/DATA_STORAGE.md
+
+# Claude analyst reports (local only; see docs/ANALYST_PLAYBOOK.md)
+analyst_reports/
