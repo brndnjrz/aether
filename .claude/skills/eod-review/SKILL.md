@@ -12,7 +12,7 @@ Read `docs/ANALYST_PLAYBOOK.md` first; grade each report against the playbook **
 1. **Collect today's reports:** `analyst_reports/YYYY-MM-DD-*.md` for today's ET date. If there are none, say so and skip to step 4.
 2. **Grade each `Trade candidate` and `Watch`:**
    - Re-read the current state with the tool the call relied on (`ticker_snapshot`, `daytrading_signals`, `orbc_scan`, `mtf_setup`).
-   - For an underlying plan: did price reach the target or the stop first? If the tools can't show the intraday path, write "can't grade from tool data" rather than guessing.
+   - For an underlying plan: did price reach the target or the stop first? Get the session's 5m bars with `mcp-tv-get-ohlcv` (`AMEX:SPY` style symbol, `date_from`/`date_to` = today, at most 1 call per report) and walk them on closes from the entry bar, like the harness. If TradingView is unavailable, write "can't grade from tool data" rather than guessing.
    - For a `Watch`: did the named trigger happen?
    - For `No trade`: note the day's move from `ticker_snapshot` so Brandon sees what sitting out cost or saved. A `No trade` isn't wrong just because price moved; the rule is about evidence, not hindsight.
 3. **Process check** per report: regime first, model trust conditions (playbook 3), evidence groups with a price-structure group and no conflict (4), stop method stated (5), "options execution unverified" (5), devil's advocate (6), validation status (7), sample sizes and bar timestamps (8). List every miss.
