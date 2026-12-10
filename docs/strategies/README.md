@@ -6,10 +6,10 @@ One file per strategy, each with its own experiment ID, so every strategy is tes
 
 | ID | Strategy | Spec | Code | Status (2026-12-09) |
 |---|---|---|---|---|
-| SPY-ORBC-v1 | Aether's ORBC: 15-min range, 2nd consecutive close confirms | [SPY-ORBC-v1.md](SPY-ORBC-v1.md) | `analysis/orbc_strategy.py` (+ `strategies/orbc_adapter.py`) | Exploratory |
-| SPY-ORB-01 | 5-minute ORB: first candle's direction | [SPY-ORB-01.md](SPY-ORB-01.md) | `analysis/strategies/orb_5m.py` | Draft spec, not run |
-| SPY-TREND-01 | Intraday trend breakout, trailing stop | [SPY-TREND-01.md](SPY-TREND-01.md) | `analysis/strategies/trend_breakout.py` (`TREND_01`) | Draft spec, not run |
-| SPY-TREND-02 | Intraday trend breakout, initial stop only, exit 15:55 | [SPY-TREND-02.md](SPY-TREND-02.md) | `analysis/strategies/trend_breakout.py` (`TREND_02`) | Draft spec, not run |
+| SPY-ORBC-v1 | Aether's ORBC: 15-min range, 2nd consecutive close confirms | [SPY-ORBC-v1.md](SPY-ORBC-v1.md) | `analysis/orbc_strategy.py` (+ `strategies/orbc_adapter.py`) | Rules locked v1 2026-12-10; Exploratory |
+| SPY-ORB-01 | 5-minute ORB: first candle's direction | [SPY-ORB-01.md](SPY-ORB-01.md) | `analysis/strategies/orb_5m.py` | Locked v1 2026-12-10, not run |
+| SPY-TREND-01 | Intraday trend breakout, trailing stop | [SPY-TREND-01.md](SPY-TREND-01.md) | `analysis/strategies/trend_breakout.py` (`TREND_01`) | Locked v1 2026-12-10, not run |
+| SPY-TREND-02 | Intraday trend breakout, initial stop only, exit 15:55 | [SPY-TREND-02.md](SPY-TREND-02.md) | `analysis/strategies/trend_breakout.py` (`TREND_02`) | Locked v1 2026-12-10, not run |
 
 ## Rules that apply to every strategy
 
@@ -18,6 +18,8 @@ One file per strategy, each with its own experiment ID, so every strategy is tes
 3. **Separate results.** Each strategy is reported on its own. Agreement between strategies is a separate, later analysis; it never changes any strategy's own result.
 4. **Nasdaq results are not SPY evidence.** The trend-breakout transcript tested Nasdaq futures; its S&P 500 futures result was about flat and Russell 2000 futures lost (-104R). SPY starts with no evidence either way.
 5. **Results are in R on SPY shares.** They are not evidence for SPY options (playbook section 7). Translating a validated strategy to options is a separate test.
+
+**Data source (pending, Brandon):** leaning toward FirstRate Data for multi-year 1-minute SPY history; deciding on cost. Until a source is bought, new strategies can only run on the ~60 days (yfinance) or ~6 months (TradingView) available, and any such result is Exploratory. Data requirements: vault note `Strategy-Experiments`.
 
 ## Shared fill model (Aether convention)
 
@@ -34,7 +36,7 @@ Trades, win rate, total R, average R, profit factor, max drawdown in R, longest 
 
 **Parameter sensitivity** (after a strategy passes): nearby values of each unsourced setting, reported as a table. Used to show robustness, never to choose new settings.
 
-## Pass and fail, decided before running (DRAFT; locked with each spec)
+## Pass and fail, decided before running (locked 2026-12-10 with the v1 specs)
 
 On the **validation** period, net of 2 bps, a strategy passes only if all hold:
 
@@ -46,7 +48,7 @@ On the **validation** period, net of 2 bps, a strategy passes only if all hold:
 
 Long and short are reported separately; a strategy can pass one side only.
 
-## Data split (DRAFT; needs a multi-year data source)
+## Data split (locked 2026-12-10; needs a multi-year data source)
 
 - **Exploratory:** whatever is available now (yfinance about 60 days, TradingView about 6 months). Code checks only; any result is labeled Exploratory and decides nothing.
 - **Development:** 2017-01 to 2020-12. Used to find bugs; rules may not be tuned on it.
@@ -57,4 +59,4 @@ For SPY-ORBC-v1, the last 6 months before 2026-12-07 were already studied, so th
 
 ## Agreement between strategies (planned; separate from each strategy's result)
 
-Two strategies **agree** when both enter in the same direction in the same session within **30 minutes** of each other (DRAFT window). The harness's `agreement()` reports, for each strategy, results on trades with agreement vs trades without. Agreement only enters the analyst playbook as evidence once the strategies involved are each Validated, and once agreement itself shows better results than either alone on validation data.
+Two strategies **agree** when both enter in the same direction in the same session within **30 minutes** of each other (window locked 2026-12-10). The harness's `agreement()` reports, for each strategy, results on trades with agreement vs trades without. Agreement only enters the analyst playbook as evidence once the strategies involved are each Validated, and once agreement itself shows better results than either alone on validation data.

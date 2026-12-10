@@ -1,6 +1,6 @@
 # SPY-ORBC-v1: Aether's Opening Range Breakout Confirmation
 
-**Status: Exploratory. Reference strategy.** The rules are Aether's current ORBC defaults (`ORBCConfig()` in `analysis/orbc_strategy.py`), unchanged. Registered here so it gets the same harness measurements as the new strategies. See `docs/ORBC_PLAYBOOK.md` for the full rules and design decisions.
+**Status: Exploratory. Reference strategy. Rules locked December 10, 2026 as v1** (`ORBCConfig()` defaults at commit `e10a86a`). The rules are Aether's current ORBC defaults (`ORBCConfig()` in `analysis/orbc_strategy.py`), unchanged. Registered here so it gets the same harness measurements as the new strategies. See `docs/ORBC_PLAYBOOK.md` for the full rules and design decisions.
 
 ## 1. Thesis
 

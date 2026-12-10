@@ -1,6 +1,6 @@
 # SPY-TREND-02: Intraday Trend Breakout, initial stop only, exit 15:55
 
-**Status: DRAFT spec, not locked, not run.** Brandon locks it (writes the date here) before the first run on real data.
+**Status: locked December 10, 2026 (v1).** Locked by Brandon as written. The [verify] rules have not yet been checked against the original source; if a check finds a difference, the corrected rules become v2 with their own lock date and v1's results stay on record. Nothing in the rules changes after the first run. Not run yet.
 
 ## 1. Thesis, in plain English
 
@@ -26,7 +26,7 @@ Shared criteria in `README.md`. Reported side by side with SPY-TREND-01 over ide
 
 ## 4. Versions
 
-- v1 (this file): draft, 2026-12-09.
+- v1 (this file): drafted 2026-12-09, **locked 2026-12-10**.
 
 ## 5. Results
 
