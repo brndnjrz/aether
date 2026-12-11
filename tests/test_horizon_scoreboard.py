@@ -97,7 +97,9 @@ def test_untrained_ticker_returns_a_row_per_horizon(storage):
     assert out["grid"] == {}
 
 
-def test_daily_row_is_included_when_requested(storage):
+def test_daily_row_is_included_when_requested(storage, isolated_storage):
+    # isolated_storage too: include_daily reads the daily model's storage, which
+    # `storage` (intraday only) does not redirect.
     out = compare_horizons("SPY", include_daily=True)
     assert "daily" in [r["horizon"] for r in out["rows"]]
 

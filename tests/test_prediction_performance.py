@@ -35,13 +35,16 @@ def test_prediction_performance_module_imports_cleanly():
         assert hasattr(pp, name), f"analysis.prediction_performance is missing {name}"
 
 
-def test_pages_model_lab_imports_cleanly():
+def test_pages_model_lab_imports_cleanly(isolated_storage, isolated_intraday_storage):
     """
     pages/model_lab.py calls render() at import time (like every page in this
-    app), which in turn calls get_prediction_history()/
-    get_intraday_prediction_history() — both already tolerate network
-    failure in resolve_predictions()/resolve_intraday_predictions() by
-    catching and log-warning rather than raising, so this is safe offline.
+    app). Its retrain-trigger panel reaches compute_*_prediction_metrics(ticker)
+    with no history, which reads the logs with resolve=True and rewrites them.
+
+    This used to be "safe offline" only because yfinance was unreachable, so
+    resolving fetched nothing. Once the network worked, this test graded the
+    real SPY prediction logs in storage/. Both storage fixtures keep the page
+    on an empty temp directory instead.
     """
     import pages.model_lab  # noqa: F401 — import success is the assertion
 

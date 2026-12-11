@@ -4,7 +4,8 @@ Shared pytest fixtures for the aether test suite.
 Ensures the project root is importable (mirrors the sys.path.insert() pattern
 used by pages/*.py) and provides a synthetic OHLCV+indicators DataFrame that
 lets analysis/ml_prediction.py be exercised end-to-end without any network
-access (yfinance is unreachable in CI/sandboxed environments).
+access. Don't assume yfinance is unreachable: every test runs against a temp
+storage directory (see _isolate_storage) because it may not be.
 """
 from __future__ import annotations
 
@@ -214,6 +215,74 @@ def pytest_configure(config):
         "full_models: run with production model sizes and search grids "
         "(statistical tests whose result depends on model capacity)",
     )
+
+
+# ── Storage isolation, automatic for every test ─────────────────────────────
+#
+# storage/ holds real trained models, real prediction logs and the only copy of
+# the trade journal. Opt-in fixtures were not enough: on 2026-12-07, once
+# yfinance became reachable from the test process, a test that took no fixture
+# graded the real SPY prediction logs. Two layers now:
+#
+# 1. _isolate_storage (autouse) points every module-level storage path at a
+#    per-test temp dir. isolated_storage / isolated_intraday_storage still work
+#    and still return a tmp_path tests can write into.
+# 2. _real_storage_guard (session, autouse) records every file in the real
+#    storage/ at the start of the run and fails the run if any changed.
+
+_REAL_STORAGE = PROJECT_ROOT / "storage"
+
+
+def _storage_signature() -> dict:
+    sig = {}
+    if not _REAL_STORAGE.exists():
+        return sig
+    for path in _REAL_STORAGE.rglob("*"):
+        if path.is_file() and not path.name.endswith(".lock"):
+            st = path.stat()
+            sig[str(path.relative_to(_REAL_STORAGE))] = (st.st_size, st.st_mtime_ns)
+    return sig
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _real_storage_guard():
+    before = _storage_signature()
+    yield
+    after = _storage_signature()
+    changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+    if changed:
+        pytest.fail(
+            "Tests changed the REAL storage/ directory: "
+            + ", ".join(changed[:10])
+            + (" ..." if len(changed) > 10 else "")
+            + ". (If the Aether app or a script was running and wrote these, re-run with it stopped.)",
+            pytrace=False,
+        )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_storage(tmp_path_factory, monkeypatch):
+    import analysis.intraday_prediction as ip
+    import analysis.ml_prediction as mp
+    import config.settings as settings
+    import portfolio.db as db
+
+    root = tmp_path_factory.mktemp("storage")
+    monkeypatch.setattr(mp, "_STORAGE_DIR", root)
+    monkeypatch.setattr(ip, "_STORAGE_DIR", root)
+    monkeypatch.setattr(settings, "STORAGE_DIR", str(root))
+    monkeypatch.setattr(db, "STORAGE_DIR", str(root))
+    monkeypatch.setattr(db, "DB_PATH", str(root / "journal.db"))
+    # init_db() caches "schema created" per process; each temp journal needs its own.
+    monkeypatch.setattr(db, "_initialized", False)
+    # Modules that keep their own copy of the path, patched only if a test loaded them.
+    for name in ("scripts.alert_sweep",):
+        mod = sys.modules.get(name)
+        if mod is not None and hasattr(mod, "STORAGE_DIR"):
+            monkeypatch.setattr(mod, "STORAGE_DIR", root)
+            if hasattr(mod, "ALERTS_PATH"):
+                monkeypatch.setattr(mod, "ALERTS_PATH", root / "alerts.jsonl")
+    yield root
 
 
 @pytest.fixture(autouse=True)

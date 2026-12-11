@@ -68,7 +68,8 @@ def _process_daily(ticker: str, force: bool, dry_run: bool, storage_dir: Path) -
     from analysis.ml_prediction import train_model
     from config.tz import now_et_iso
 
-    check = check_all_retrain_triggers(ticker)
+    # resolve=True: a background job may grade the log before judging a drop.
+    check = check_all_retrain_triggers(ticker, resolve=True)
     should_retrain = force or check["should_retrain"]
     record = {
         "ticker": ticker, "interval": None, "ran_at": now_et_iso(),
@@ -106,7 +107,7 @@ def _process_intraday(ticker: str, interval: str, force: bool, dry_run: bool, st
     from analysis.intraday_prediction import train_intraday_model
     from config.tz import now_et_iso
 
-    check = check_all_retrain_triggers(ticker, interval=interval)
+    check = check_all_retrain_triggers(ticker, interval=interval, resolve=True)
     should_retrain = force or check["should_retrain"]
     record = {
         "ticker": ticker, "interval": interval, "ran_at": now_et_iso(),

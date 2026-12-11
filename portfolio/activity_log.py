@@ -6,6 +6,8 @@ can be checked against what was actually on screen at the time.
 import json
 import logging
 from typing import List, Dict, Any, Optional
+
+import pandas as pd
 from portfolio.db import get_conn, init_db
 from config.tz import now_et_iso
 
@@ -36,21 +38,45 @@ def log_activity(event_type: str, ticker: str, detail: Dict[str, Any]):
         logger.info(f"Logged activity id={cur.lastrowid} event_type={event_type} ticker={ticker.upper().strip()}")
 
 
+def _to_utc(value: str) -> Optional[pd.Timestamp]:
+    """Parse a stored ISO timestamp to UTC. Naive is treated as UTC (repo convention)."""
+    try:
+        ts = pd.to_datetime(value, utc=True, format="mixed")
+    except (TypeError, ValueError):
+        return None
+    return None if pd.isna(ts) else ts
+
+
 def get_activity_in_window(start_iso: str, end_iso: str, ticker: Optional[str] = None) -> List[Dict]:
+    """
+    Activity rows logged between two instants (inclusive), oldest first.
+
+    Compared as real timestamps, not strings. `logged_at` mixes -04:00 and
+    -05:00 offsets (daylight vs standard time), and SQL BETWEEN on ISO text
+    compares the local clock digits and ignores the offset, so windows near a
+    clock change, or given in a different offset, silently dropped or
+    included the wrong rows.
+    """
+    start, end = _to_utc(start_iso), _to_utc(end_iso)
+    if start is None or end is None:
+        logger.warning(f"get_activity_in_window: unparseable window {start_iso!r} to {end_iso!r}")
+        return []
     init_db()
     with get_conn() as conn:
         if ticker:
             rows = conn.execute(
-                "SELECT * FROM activity_log WHERE logged_at BETWEEN ? AND ? AND ticker = ? ORDER BY logged_at",
-                (start_iso, end_iso, ticker.upper().strip()),
+                "SELECT * FROM activity_log WHERE ticker = ? ORDER BY id", (ticker.upper().strip(),),
             ).fetchall()
         else:
-            rows = conn.execute(
-                "SELECT * FROM activity_log WHERE logged_at BETWEEN ? AND ? ORDER BY logged_at",
-                (start_iso, end_iso),
-            ).fetchall()
-        logger.debug(f"get_activity_in_window({start_iso} to {end_iso}, ticker={ticker}): {len(rows)} rows")
-        return [dict(r) for r in rows]
+            rows = conn.execute("SELECT * FROM activity_log ORDER BY id").fetchall()
+    out = []
+    for r in rows:
+        ts = _to_utc(r["logged_at"])
+        if ts is not None and start <= ts <= end:
+            out.append((ts, dict(r)))
+    out.sort(key=lambda pair: pair[0])
+    logger.debug(f"get_activity_in_window({start_iso} to {end_iso}, ticker={ticker}): {len(out)} rows")
+    return [row for _, row in out]
 
 
 def get_recent_activity(limit: int = 10) -> List[Dict]:
@@ -58,7 +84,8 @@ def get_recent_activity(limit: int = 10) -> List[Dict]:
     init_db()
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT * FROM activity_log ORDER BY logged_at DESC LIMIT ?",
+            # id is insertion order, which is time order; logged_at is text with mixed offsets.
+            "SELECT * FROM activity_log ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
         logger.debug(f"get_recent_activity(limit={limit}): {len(rows)} rows")
@@ -82,7 +109,7 @@ def get_events_by_type(
     if ticker:
         sql += " AND ticker = ?"
         params.append(ticker.upper())
-    sql += " ORDER BY logged_at DESC LIMIT ?"
+    sql += " ORDER BY id DESC LIMIT ?"  # insertion order; logged_at text mixes offsets
     params.append(limit)
 
     with get_conn() as conn:

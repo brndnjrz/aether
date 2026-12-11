@@ -63,25 +63,39 @@ def check_staleness_trigger(ticker: str, *, interval: Optional[str] = None) -> D
     }
 
 
-def check_performance_drop_trigger(ticker: str, *, interval: Optional[str] = None) -> Dict[str, Any]:
+def check_performance_drop_trigger(
+    ticker: str, *, interval: Optional[str] = None, resolve: bool = False,
+) -> Dict[str, Any]:
     """
     Compares the model's persisted trained-in directional_accuracy against
     the LIVE win_rate from analysis.prediction_performance — never
     re-derives correctness, reads it via the same compute_*_prediction_metrics()
     chain Phases 1/2 already established.
     {"triggered", "trained_accuracy", "live_accuracy", "n_resolved", "reason"}.
+
+    resolve=False (default) reads the prediction log as-is. Resolving fetches
+    prices and rewrites the log, which the pages that call this (Model Lab,
+    Trading Desk) must not do on render. Predictions graded later by the
+    app's own resolve paths are counted then. scripts/scheduled_retrain.py
+    passes resolve=True: it is a background job that retrains anyway.
     """
     ticker = ticker.upper()
     if interval is None:
         from analysis.ml_prediction import _load_model_metadata
         from analysis.prediction_performance import compute_daily_prediction_metrics
+        from analysis.ml_prediction import get_prediction_history
         trained_accuracy = _load_model_metadata(ticker).get("directional_accuracy")
-        metrics = compute_daily_prediction_metrics(ticker)
+        metrics = compute_daily_prediction_metrics(
+            ticker, history=get_prediction_history(ticker, resolve=resolve),
+        )
     else:
-        from analysis.intraday_prediction import load_metadata
+        from analysis.intraday_prediction import get_intraday_prediction_history, load_metadata
         from analysis.prediction_performance import compute_intraday_prediction_metrics
         trained_accuracy = load_metadata(ticker, interval).get("directional_accuracy")
-        metrics = compute_intraday_prediction_metrics(ticker, interval)
+        metrics = compute_intraday_prediction_metrics(
+            ticker, interval,
+            history=get_intraday_prediction_history(ticker, interval, resolve=resolve),
+        )
 
     live_accuracy = metrics.get("win_rate")
     n_resolved = metrics.get("n_resolved", 0)
@@ -162,12 +176,14 @@ def check_regime_change_trigger(ticker: str, df=None) -> Dict[str, Any]:
 
 
 def check_all_retrain_triggers(
-    ticker: str, *, interval: Optional[str] = None, df=None,
+    ticker: str, *, interval: Optional[str] = None, df=None, resolve: bool = False,
 ) -> Dict[str, Any]:
     """Runs all three checks. {"ticker", "interval", "should_retrain": True if
-    ANY triggered, "triggers": {"staleness", "performance_drop", "regime_change"}}."""
+    ANY triggered, "triggers": {"staleness", "performance_drop", "regime_change"}}.
+
+    resolve=False keeps it read-only for the pages; see check_performance_drop_trigger."""
     staleness = check_staleness_trigger(ticker, interval=interval)
-    performance_drop = check_performance_drop_trigger(ticker, interval=interval)
+    performance_drop = check_performance_drop_trigger(ticker, interval=interval, resolve=resolve)
     regime_change = check_regime_change_trigger(ticker, df=df)
 
     return {

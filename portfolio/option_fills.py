@@ -4,7 +4,7 @@ per buy or sell), since brokers report fills, not round trips. Round-trip
 P&L is derived separately in portfolio/round_trips.py.
 """
 import logging
-from typing import List, Dict, Optional
+from typing import Any, List, Dict, Optional
 from portfolio.db import get_conn, init_db
 
 logger = logging.getLogger(__name__)
@@ -69,25 +69,47 @@ def remove_fill(fill_id: int):
         logger.info(f"Removed option fill id={fill_id}")
 
 
+# Sentinel: "leave the model-signal link as it is". None means "clear it".
+KEEP_LINK = object()
+
+
 def update_fill(fill_id: int, ticker: str, strike: float, option_type: str, expiry_date: str,
                  side: str, qty: int, price: float, filled_at: str, notes: str = "",
-                 prediction_ref: Optional[str] = None,
+                 prediction_ref: Any = KEEP_LINK,
                  prediction_ref_source: Optional[str] = None):
-    """Editing a fill through the UI is a user tag — see add_fill."""
-    if prediction_ref and not prediction_ref_source:
-        prediction_ref_source = "user"
+    """
+    Update a fill's trade details.
+
+    The model-signal link (prediction_ref / prediction_ref_source) is left
+    unchanged unless `prediction_ref` is passed. Editing a typo in the notes
+    used to null both columns and silently erase the attribution that
+    model-vs-discretionary depends on. Pass a ref to re-link (recorded as a
+    "user" tag), or None to mark the fill discretionary.
+    """
+    trade_cols = (ticker.upper().strip(), strike, option_type.lower(), expiry_date,
+                  side.lower(), qty, price, filled_at, notes.strip())
     init_db()
     with get_conn() as conn:
-        conn.execute(
-            """UPDATE option_fills
-               SET ticker = ?, strike = ?, option_type = ?, expiry_date = ?,
-                   side = ?, qty = ?, price = ?, filled_at = ?, notes = ?,
-                   prediction_ref = ?,
-                   prediction_ref_source = ?
-               WHERE id = ?""",
-            (ticker.upper().strip(), strike, option_type.lower(), expiry_date,
-             side.lower(), qty, price, filled_at, notes.strip(), prediction_ref,
-             prediction_ref_source, fill_id),
-        )
+        if prediction_ref is KEEP_LINK:
+            conn.execute(
+                """UPDATE option_fills
+                   SET ticker = ?, strike = ?, option_type = ?, expiry_date = ?,
+                       side = ?, qty = ?, price = ?, filled_at = ?, notes = ?
+                   WHERE id = ?""",
+                (*trade_cols, fill_id),
+            )
+        else:
+            if prediction_ref and not prediction_ref_source:
+                prediction_ref_source = "user"
+            if not prediction_ref:
+                prediction_ref, prediction_ref_source = None, None
+            conn.execute(
+                """UPDATE option_fills
+                   SET ticker = ?, strike = ?, option_type = ?, expiry_date = ?,
+                       side = ?, qty = ?, price = ?, filled_at = ?, notes = ?,
+                       prediction_ref = ?, prediction_ref_source = ?
+                   WHERE id = ?""",
+                (*trade_cols, prediction_ref, prediction_ref_source, fill_id),
+            )
         conn.commit()
         logger.info(f"Updated option fill id={fill_id} ticker={ticker.upper().strip()}")

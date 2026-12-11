@@ -434,8 +434,8 @@ def _render_options_tab(ticker: str, price: float, regime: dict):
     st.markdown(f"**Options — {ticker}**")
     st.caption(
         "**How to read this:** IV Rank tells you whether options are currently expensive or "
-        "cheap relative to the past year — above 60 means expensive (favor selling premium), "
-        "below 30 means cheap (favor buying premium). The Strategy Recommendation below "
+        f"cheap relative to the past year — above {IVR_HIGH} means expensive (favor selling premium), "
+        f"below {IVR_LOW} means cheap (favor buying premium). The Strategy Recommendation below "
         "combines that reading with the current trend into one starting idea — a prompt for "
         "your own analysis, not a signal to trade automatically. Hover the ⓘ on any metric "
         "below for what it specifically means."
@@ -484,18 +484,19 @@ def _render_options_tab(ticker: str, price: float, regime: dict):
     # Strategy recommendation based on IVR and trend
     trend = regime.get("trend", "Sideways")
     st.markdown("**Strategy Recommendation**")
-    if ivr > 60 and trend == "Sideways":
+    # Same IVR_HIGH / IVR_LOW as the badge above and Trading Desk's Options section.
+    if ivr > IVR_HIGH and trend == "Sideways":
         st.success("🏆 **Iron Condor** — High IV rank + range-bound = ideal premium selling conditions")
         st.write("Sell OTM call spread + OTM put spread. Target 1-2% portfolio risk. 30-45 DTE.")
-    elif ivr > 60 and trend == "Uptrend":
+    elif ivr > IVR_HIGH and trend == "Uptrend":
         st.success("✅ **Bull Put Spread** — High IV rank + uptrend = sell put credit spread")
         st.write("Sell ATM put, buy further OTM put. Collect premium with directional edge.")
-    elif ivr > 60 and trend == "Downtrend":
+    elif ivr > IVR_HIGH and trend == "Downtrend":
         st.success("✅ **Bear Call Spread** — High IV rank + downtrend = sell call credit spread")
-    elif ivr < 30 and trend == "Uptrend":
+    elif ivr < IVR_LOW and trend == "Uptrend":
         st.info("📈 **Long Call / Debit Spread** — Low IV = options cheap = favor buying premium")
         st.write("Buy ATM call or bull call spread. IV expansion can amplify gains.")
-    elif ivr < 30 and trend == "Downtrend":
+    elif ivr < IVR_LOW and trend == "Downtrend":
         st.info("📉 **Long Put / Debit Spread** — Low IV + downtrend = buy directional protection")
     else:
         st.warning(f"⚠️ **Mixed signals** — IV Rank {ivr:.0f} with {trend} trend. Consider covered call on existing position.")
@@ -595,7 +596,10 @@ def _metric_row(label: str, value, pct: bool = False, suffix: str = ""):
     try:
         v = float(value)
         if pct:
-            v_pct = v * 100 if abs(v) < 1 else v
+            # data/fundamentals.py returns every ratio as a fraction (1.2 = 120%).
+            # The old "is it already a percent?" check (abs(v) < 1) showed 120%
+            # growth, or Apple's >100% ROE, as about 1%.
+            v_pct = v * 100
             color = "green" if v_pct > 0 else "red"
             st.write(f"{label}: **:{color}[{v_pct:.1f}%]**")
         else:

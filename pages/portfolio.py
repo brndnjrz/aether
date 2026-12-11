@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from ui.shell import page_header
 
-from portfolio.option_fills import add_fill, get_fills, remove_fill, update_fill
+from portfolio.option_fills import KEEP_LINK, add_fill, get_fills, remove_fill, update_fill
 from portfolio.round_trips import compute_round_trips
 from portfolio.activity_log import get_activity_in_window, EVENT_LABELS
 from config.tz import MARKET_TZ, now_et
@@ -621,13 +621,35 @@ def _render_edit_fill_form(f: dict):
 
             notes = st.text_area("Notes (optional)", value=f.get("notes") or "", key=f"edit_notes_{fid}")
 
+            # The model-signal link survives an edit unless changed here on purpose.
+            current_ref = f.get("prediction_ref")
+            keep_label = (
+                f"Keep current link ({current_ref}, {f.get('prediction_ref_source') or 'unknown source'})"
+                if current_ref else "Keep current link (discretionary)"
+            )
+            discretionary_label = "— discretionary (no model signal)"
+            edit_pred_options = _recent_prediction_refs(f["ticker"])
+            link_choice = st.selectbox(
+                "Motivated by which signal?",
+                [keep_label, discretionary_label] + [label for label, _ in edit_pred_options],
+                key=f"edit_link_{fid}",
+                help="Leave on 'Keep current link' to edit trade details without touching attribution.",
+            )
+
             csave, ccancel = st.columns(2)
             saved = csave.form_submit_button("Save changes", type="primary")
             cancelled = ccancel.form_submit_button("Cancel")
 
         if saved:
             filled_at = datetime.combine(fill_date, fill_time, tzinfo=MARKET_TZ).isoformat()
-            update_fill(fid, ticker, strike, option_type, expiry_date.isoformat(), side, int(qty), price, filled_at, notes)
+            if link_choice == keep_label:
+                new_ref = KEEP_LINK
+            elif link_choice == discretionary_label:
+                new_ref = None
+            else:
+                new_ref = dict(edit_pred_options).get(link_choice)
+            update_fill(fid, ticker, strike, option_type, expiry_date.isoformat(), side, int(qty),
+                        price, filled_at, notes, prediction_ref=new_ref)
             logger.info(f"[portfolio] Fill #{fid} ({ticker}) updated")
             st.session_state["editing_fill_id"] = None
             # A changed fill time can move this row to a new sort position —

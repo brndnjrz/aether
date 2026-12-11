@@ -84,6 +84,31 @@ def test_check_staleness_trigger_uses_settings_constant_not_hardcoded_30(isolate
 
 # ── check_performance_drop_trigger ───────────────────────────────────────────
 
+@pytest.mark.parametrize("interval", [None, "15m"])
+def test_check_performance_drop_trigger_reads_without_resolving_by_default(
+    isolated_storage, isolated_intraday_storage, monkeypatch, interval,
+):
+    """Model Lab and Trading Desk render this; resolving would rewrite the log."""
+    import analysis.intraday_prediction as ip
+    import analysis.ml_prediction as ml
+    import analysis.retrain_triggers as rt
+    from analysis.retrain_triggers import check_all_retrain_triggers, check_performance_drop_trigger
+
+    # The regime check fetches VIX; keep this test offline.
+    monkeypatch.setattr(rt, "check_regime_change_trigger", lambda ticker, df=None: {"triggered": False})
+    seen = []
+    real_daily, real_intra = ml.get_prediction_history, ip.get_intraday_prediction_history
+    monkeypatch.setattr(ml, "get_prediction_history",
+                        lambda t, resolve=True: seen.append(resolve) or real_daily(t, resolve=False))
+    monkeypatch.setattr(ip, "get_intraday_prediction_history",
+                        lambda t, i="15m", resolve=True: seen.append(resolve) or real_intra(t, i, resolve=False))
+
+    check_performance_drop_trigger("ZZNORESOLVE", interval=interval)
+    check_all_retrain_triggers("ZZNORESOLVE", interval=interval, df=None)
+    check_performance_drop_trigger("ZZNORESOLVE", interval=interval, resolve=True)
+    assert seen == [False, False, True]
+
+
 def test_check_performance_drop_trigger_requires_minimum_resolved_sample(isolated_storage):
     from analysis.ml_prediction import _predictions_path, _STORAGE_DIR
     from analysis.retrain_triggers import check_performance_drop_trigger
@@ -197,7 +222,7 @@ def test_check_all_retrain_triggers_should_retrain_true_if_any_fires(isolated_st
     import analysis.retrain_triggers as rt
 
     monkeypatch.setattr(rt, "check_staleness_trigger", lambda ticker, interval=None: {"triggered": True, "reason": "stale"})
-    monkeypatch.setattr(rt, "check_performance_drop_trigger", lambda ticker, interval=None: {"triggered": False, "reason": "fine"})
+    monkeypatch.setattr(rt, "check_performance_drop_trigger", lambda ticker, interval=None, resolve=False: {"triggered": False, "reason": "fine"})
     monkeypatch.setattr(rt, "check_regime_change_trigger", lambda ticker, df=None: {"triggered": False, "reason": "calm"})
 
     result = rt.check_all_retrain_triggers("ZZANY")
@@ -208,7 +233,7 @@ def test_check_all_retrain_triggers_should_retrain_false_if_none_fire(isolated_s
     import analysis.retrain_triggers as rt
 
     monkeypatch.setattr(rt, "check_staleness_trigger", lambda ticker, interval=None: {"triggered": False, "reason": "fresh"})
-    monkeypatch.setattr(rt, "check_performance_drop_trigger", lambda ticker, interval=None: {"triggered": False, "reason": "fine"})
+    monkeypatch.setattr(rt, "check_performance_drop_trigger", lambda ticker, interval=None, resolve=False: {"triggered": False, "reason": "fine"})
     monkeypatch.setattr(rt, "check_regime_change_trigger", lambda ticker, df=None: {"triggered": False, "reason": "calm"})
 
     result = rt.check_all_retrain_triggers("ZZNONE")

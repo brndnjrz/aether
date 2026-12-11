@@ -5,6 +5,7 @@ Used for regime detection and macro context overlay.
 import time
 import logging
 from typing import Dict, Any
+from config.settings import DOW_TICKER, NASDAQ_TICKER, RUSSELL_TICKER, SP500_TICKER, VIX_TICKER
 from data.price_data import get_price_history
 
 logger = logging.getLogger(__name__)
@@ -21,7 +22,7 @@ def get_vix_data(ttl: int = 300) -> Dict[str, Any]:
         logger.debug("get_vix_data cache hit")
         return _cache[key]["data"]
     try:
-        df = get_price_history("^VIX", period="1y", interval="1d")
+        df = get_price_history(VIX_TICKER, period="1y", interval="1d")
         if df is None or df.empty:
             logger.warning("VIX data unavailable — no price history returned for ^VIX")
             return {"current": None, "regime": None, "status": "unavailable"}
@@ -60,10 +61,10 @@ def get_market_overview(ttl: int = 300) -> Dict[str, Any]:
         return _cache[key]["data"]
 
     indices = {
-        "S&P 500": "^GSPC",
-        "NASDAQ": "^IXIC",
-        "Dow Jones": "^DJI",
-        "Russell 2000": "^RUT",
+        "S&P 500": SP500_TICKER,
+        "NASDAQ": NASDAQ_TICKER,
+        "Dow Jones": DOW_TICKER,
+        "Russell 2000": RUSSELL_TICKER,
     }
     result = {}
     for name, ticker in indices.items():
@@ -100,7 +101,7 @@ def get_sp500_regime(ttl: int = 600) -> Dict[str, Any]:
         return _cache[key]["data"]
 
     try:
-        df = get_price_history("^GSPC", period="1y", interval="1d")
+        df = get_price_history(SP500_TICKER, period="1y", interval="1d")
         if df is None or len(df) < 50:
             logger.warning("SP500 regime: insufficient price history for ^GSPC")
             return {"regime": "Unknown"}

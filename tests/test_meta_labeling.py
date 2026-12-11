@@ -199,3 +199,32 @@ def test_verdict_respects_the_threshold():
 def test_fit_returns_none_rather_than_a_useless_model():
     X, prob, correct = _primary(n=MIN_META_SAMPLES - 10)
     assert fit_meta_model(build_meta_features(X, prob), correct) is None
+
+
+# ── it must also beat always guessing the common direction (Known-Issues #0) ──
+
+def test_refuses_when_filtered_precision_loses_to_the_majority_baseline():
+    """
+    The filter can beat "take every signal" while a constant guess still wins.
+    On a market that went up 95% of the time, always-bullish scores ~95%; a
+    filter that lifts precision to the 70s has found structure, not an edge.
+    """
+    X, prob, correct = _primary()
+    direction = np.ones(len(prob), dtype=int)
+    direction[::20] = 0  # 95% up
+    out = evaluate_meta_model(build_meta_features(X, prob), correct, gap=5, y_true_binary=direction)
+
+    assert out["best"]["gain"] >= MIN_PRECISION_GAIN       # it does beat taking everything
+    assert out["majority_baseline"] >= 0.9
+    assert not out["usable"]
+    assert "more common direction" in out["reason"]
+
+
+def test_still_usable_when_it_beats_a_balanced_majority_baseline():
+    X, prob, correct = _primary()
+    direction = np.tile([0, 1], len(prob) // 2 + 1)[: len(prob)]  # 50/50 market
+    out = evaluate_meta_model(build_meta_features(X, prob), correct, gap=5, y_true_binary=direction)
+
+    assert out["majority_baseline"] == 0.5
+    assert out["usable"], out["reason"]
+    assert "always-one-way baseline" in out["reason"]

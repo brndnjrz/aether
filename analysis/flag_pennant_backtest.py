@@ -8,7 +8,7 @@ second simulation convention.
 Stop placement: the flag's opposite boundary (flag low for bull, flag high
 for bear) — violating that level invalidates the consolidation thesis
 itself, which is a tighter and more pattern-derived level than the pole
-midpoint. Floored at 1x ATR from entry so stops aren't unrealistically
+midpoint. Floored at stop_atr_mult x ATR (default 1.5) from entry so stops aren't unrealistically
 tight in low-volatility consolidations.
 
 Target placement: classic measured move — the pole's height projected

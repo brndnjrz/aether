@@ -5,6 +5,7 @@ Position sizing and risk — implements the Financial Analyst's framework:
 """
 import logging
 from typing import Any, Dict, Optional
+from config.settings import MAX_POSITION_PCT
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +45,9 @@ def position_size_from_stop(
         "risk_pct_of_portfolio": round(risk_pct * 100, 2),
         "risk_reward_3to1_target": round(entry_price + risk_per_share * 3, 2),
         "risk_reward_2to1_target": round(entry_price + risk_per_share * 2, 2),
+        # A tight stop sizes the position up; flag when it passes the cap.
+        "max_position_pct": round(MAX_POSITION_PCT * 100, 2),
+        "exceeds_max_position": position_pct > MAX_POSITION_PCT,
     }
 
 

@@ -39,7 +39,9 @@ def _sp500_regime_markov() -> dict:
     from analysis.indicators import calculate_indicators
     from analysis.regime_markov import analyze_regime_markov
 
-    sp500_df = get_price_history("^GSPC", period="2y", interval="1d")
+    from config.settings import SP500_TICKER
+
+    sp500_df = get_price_history(SP500_TICKER, period="2y", interval="1d")
     if sp500_df is None or sp500_df.empty:
         return {"available": False, "reason": "No S&P 500 price history available."}
     return analyze_regime_markov(calculate_indicators(sp500_df), "S&P 500")

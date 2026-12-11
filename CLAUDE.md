@@ -15,7 +15,7 @@ and how a user drives it — this file is conventions, commands, and traps.
 
 ```bash
 streamlit run app.py          # run the dashboard (localhost:8501)
-pytest tests/ -q              # full suite (~540 tests), ~2 min, no network needed.
+pytest tests/ -q              # full suite (~650 tests), ~2 min, no network needed.
                                # tests/conftest.py's autouse fast_model_config shrinks
                                # models and search grids; tests marked
                                # @pytest.mark.full_models run at production settings
@@ -54,6 +54,14 @@ sqlite3 storage/journal.db "select * from activity_log"
 - Chart-grid panes show the still-forming bar, like any charting platform. That
   is display only; never feed `ui/chart_figures` output to a model.
 - `config/settings.py` centralizes thresholds. Don't hardcode a cutoff in a page.
+- **`mcp_server/` is a read-only MCP server for Claude** (`server.py` registers,
+  `tools.py` holds plain testable functions, `tests/test_mcp_tools.py`). It must
+  never train, call `predict()`, resolve a log, or write to `storage/`: read
+  models through `build_consensus()` / `compare_horizons()` (both
+  `resolve=False`), open `journal.db` with `mode=ro`, and route every fetch
+  through `tools._fetch` so tests stay offline. Note that
+  `compute_*_prediction_metrics(ticker)` without `history=` resolves (writes).
+  Uses the mcp 2.x API (`MCPServer`, not v1 `FastMCP`); log to stderr only.
 
 ## Timestamps — the recurring source of bugs
 
@@ -104,8 +112,11 @@ sqlite3 storage/journal.db "select * from activity_log"
 - Statistical tests (random walk not reliable, holdout significance) depend on
   model capacity. Mark them `@pytest.mark.full_models` so the fast fixture
   leaves them at production settings.
-- No network in tests. yfinance is unreachable in sandbox/CI. Use the synthetic
-  fixtures in `tests/conftest.py`:
+- No network in tests. Don't rely on yfinance being unreachable: since
+  2026-12-07 the work Mac's Claude sandbox allows Yahoo, and a test that was
+  "safe offline" (importing `pages.model_lab`) graded the real prediction logs.
+  Any test that can reach a resolver needs `isolated_storage` *and*
+  `isolated_intraday_storage`. Use the synthetic fixtures in `tests/conftest.py`:
   - `synthetic_indicators_df` — daily OHLCV through real `calculate_indicators()`
   - `make_intraday_session(closes, date=...)` — one ET session from an explicit
     list of closes, for testing bar-by-bar state machines deterministically
@@ -173,12 +184,12 @@ sqlite3 storage/journal.db "select * from activity_log"
   both discover tickers from `storage/*_accuracy.json` filenames — don't wire
   either into a page; run them via cron/launchd outside the repo. Streamlit has
   no background loop, so anything periodic has to live here.
-- **Verify "unused" before deleting.** Several confirmed-dead functions
-  (`portfolio/journal.py::get_closed_performance`, `analysis/risk.py`'s
-  portfolio-level metrics/Kelly helpers) were leftovers from the cut
-  Positions/Risk Analytics tabs, invisible until grepped for real call sites
-  across `pages/`, `analysis/`, and `tests/` — a name appearing in an
-  `__init__.py`'s `__all__` is not evidence it's used.
+- **Verify "unused" before deleting.** Grep for real call sites across
+  `pages/`, `ui/`, `analysis/`, `scripts/`, `mcp_server/` and `tests/` first; a
+  name in an `__init__.py`'s `__all__` is not evidence it's used. Example: Strategy
+  Lab's old multi-timeframe tab (`_render_mtf` and seven helpers, removed
+  2026-12-07) had zero callers outside its own chain, but `analysis/mtf_strategy.py`
+  behind it is live (the MCP `mtf_setup` tool uses it) and stays.
 
 ## Docs
 

@@ -251,3 +251,26 @@ clock time over the prior 10 sessions (strictly prior, so no look-ahead), via
 itself is unchanged because flag/pennant scoring, the MTF setups, and the
 intraday model's `vol_ratio` feature all read it. The confidence score's volume
 thrust uses the same baseline as the filter.
+
+## Design decision: keep the VWAP and ATR filters (December 7, 2026)
+
+On 6 months of SPY 5-minute data (Aether and the TradingView Pine port agreed),
+neither the VWAP filter nor the ATR filter changed a single trade: every
+breakout that passed the volume filter was already on the right side of VWAP,
+and every opening range was wider than `0.5 × ATR`. Today's live check showed
+the same thing: `range_vs_atr` was 2.84.
+
+Kept on, unchanged, for three reasons:
+
+- **They are part of the spec,** and removing them would change behavior on
+  every ticker that hasn't been tested.
+- **They cost nothing on SPY,** which is where all the evidence comes from. A
+  filter that never fires can't hurt results there.
+- **They are the filters most likely to matter elsewhere:** thinner or choppier
+  tickers are where a breakout against VWAP, or a dead open, actually happens.
+
+What changes is how they're read: on SPY, a pass on VWAP or ATR is **not**
+evidence for a trade, and the analyst playbook (`docs/ANALYST_PLAYBOOK.md`,
+section 6) says not to cite them as confirmation. Re-tuning (for example
+`atr_multiple` 1.5-2.0, per the caveat above) is a new spec version: lock it
+before backtesting, like any rule change.
