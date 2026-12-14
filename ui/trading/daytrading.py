@@ -19,7 +19,7 @@ from analysis.regime_markov import analyze_regime_markov
 from ai.stock_brief import generate_daytrading_brief
 from ai.stock_brief import format_ai_markdown
 from ai.client import ai_available
-from analysis.patterns import detect_candlestick_pattern
+from analysis.patterns import CandleFilters, detect_candlestick_pattern, filters_from_settings
 from analysis.trendlines import detect_recent_trendlines
 from analysis.trendlines import detect_swing_points
 from analysis.flag_pennant_detection import detect_flag_pennant_patterns
@@ -68,6 +68,16 @@ def _load_intraday(ticker: str, interval: str):
     df = latest_session(df) if interval in ("5m", "15m") else _last_sessions(df, 5)
     logger.debug(f"[trading] Intraday load for {ticker} ({interval}) succeeded with {len(df)} rows")
     return df
+
+
+@st.cache_data(ttl=60)
+def _load_intraday_context(ticker: str, interval: str):
+    """The untrimmed ~1 month frame _load_intraday starts from (same fetch, served from cache).
+    The candlestick filters read swings/ATR from it, like the TradingView indicator on a full chart."""
+    df = get_price_history(ticker, period="1mo", interval=interval, ttl=60)
+    if df is None or df.empty:
+        return df
+    return add_volume_baseline(calculate_indicators(df))
 
 
 @st.cache_data(ttl=300)
@@ -209,8 +219,30 @@ def _render_daytrading():
     ta_dir, ta_note = ta_card["direction"], ta_card["note"]
     st.caption("Trend Alignment always compares against daily MAs — it's the swing-trend backdrop regardless of the intraday interval selected above.")
 
+    # Optional engulfing filters; the same switches as the TradingView candlestick indicator
+    # (tradingview/pine/indicators/candlestick_patterns.pine). Defaults: config/settings.py CANDLE_*.
+    base = filters_from_settings()
+    with st.expander("Candlestick filters (match the TradingView indicator)", expanded=False):
+        fc1, fc2, fc3 = st.columns(3)
+        strict = fc1.checkbox("Engulfing: strict, no ties", value=base.strict_engulfing, key="dt_candle_strict")
+        prior = fc1.checkbox("Engulfing: require a prior move", value=base.require_prior_move, key="dt_candle_prior")
+        prior_bars = fc2.number_input("Prior-move lookback (bars)", min_value=2, value=base.prior_move_bars, step=1, key="dt_candle_prior_bars")
+        min_body = fc2.number_input("Minimum body (x ATR 14, 0 = off)", min_value=0.0, value=float(base.min_body_atr), step=0.1, key="dt_candle_min_body")
+        at_level = fc3.checkbox("Engulfing only at a swing level", value=base.at_swing_level, key="dt_candle_at_level")
+        level_atr = fc3.number_input("Distance to swing level (x ATR)", min_value=0.0, value=float(base.level_atr), step=0.1, key="dt_candle_level_atr")
+        st.caption("All off = the original rules. Set these the same as the TradingView indicator's "
+                   "Experimental and Location filters and the two will agree on the same bars.")
+    candle_filters = CandleFilters(
+        strict_engulfing=strict, require_prior_move=prior, prior_move_bars=int(prior_bars),
+        min_body_atr=float(min_body), at_swing_level=at_level, level_atr=float(level_atr),
+    )
+
     pattern_df = finished if has_finished else daily
-    pattern = detect_candlestick_pattern(pattern_df)
+    pattern_context = None
+    if has_finished and candle_filters.active:
+        ctx_full = _load_intraday_context(ticker, interval)
+        pattern_context = drop_incomplete_bars(ctx_full, interval) if ctx_full is not None else None
+    pattern = detect_candlestick_pattern(pattern_df, candle_filters, context=pattern_context)
     if pattern:
         sig5.markdown(_signal_html("Candlestick Pattern", pattern["name"], pattern["note"], pattern["direction"]), unsafe_allow_html=True)
     else:

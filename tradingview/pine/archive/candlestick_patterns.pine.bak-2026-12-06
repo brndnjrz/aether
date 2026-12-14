@@ -1,0 +1,107 @@
+//@version=6
+// Aether candlestick patterns: port of analysis/patterns.py::detect_candlestick_pattern
+// (aether commit 2dbb85c). Deterministic OHLC geometry, no indicators, no volume, no trend filter.
+//
+// Patterns, in Aether's precedence order (first match wins, one result per bar):
+//   1. Bullish Engulfing (bull)  prev close < prev open, close > open,
+//                                open <= prev close AND close >= prev open   (bodies only, ties count)
+//   2. Bearish Engulfing (bear)  prev close > prev open, close < open,
+//                                open >= prev close AND close <= prev open
+//   3. Doji (neutral)            high - low > 0 AND |close - open| / (high - low) <= 0.1 (DOJI_BODY_RATIO)
+//   4. Inside Bar (neutral)      high <= prev high AND low >= prev low  (ties count)
+//   5. NR4 (neutral)             (high - low) < min of the 3 prior bars' (high - low)  (strict)
+// Aether also returns nothing unless the frame holds >= 4 bars.
+//
+// Exact: every rule, threshold, tie-handling and the precedence chain above.
+// Context notes (not approximations of the rules, but of the data Aether feeds them):
+//   - Aether evaluates only the LATEST bar of the frame it is given. This script evaluates every
+//     bar as if it were the latest, so each historical marker is what Aether would have said
+//     when that bar was the newest one.
+//   - Day Trading page (ui/trading/daytrading.py) uses the selected intraday interval
+//     (5m/15m/30m/1h, default 15m) or daily if intraday is empty, and does NOT drop the
+//     still-forming bar, so its live answer can change until the bar closes (same as this
+//     script's realtime bar). 5m/15m are fetched with period="1d" (today's session only), so the
+//     first 3 bars of each session return None and bar 2 never compares against yesterday.
+//     Turn on "Day Trading 5m/15m session window" to mimic that. 30m/1h use period="5d"
+//     and the MTF backtest (analysis/mtf_strategy.py, 5m, period="60d") span sessions: leave it off.
+//   - yfinance data is regular-hours and split/dividend adjusted (auto_adjust=True). Use an RTH
+//     chart; small price differences between feeds can flip tie-sensitive rules (engulfing,
+//     inside bar), which are by far the most common source of mismatches.
+//   - Per-pattern toggles only hide markers/alerts by default; precedence is still decided over
+//     all five rules, so a hidden Engulfing still suppresses a Doji on the same bar (Aether
+//     behavior). "Show every match" ignores precedence for exploration.
+indicator("Aether candlestick patterns", overlay=true)
+
+// ---- Inputs ----
+dojiRatio    = input.float(0.1, "DOJI_BODY_RATIO", minval=0.0, step=0.01, group="Thresholds")
+nrLen        = input.int(4, "NR lookback (bars incl. current)", minval=2, group="Thresholds")
+minBars      = input.int(4, "Min bars in frame", minval=2, group="Thresholds", tooltip="Aether returns None when len(df) < 4.")
+sessWindow   = input.bool(false, "Day Trading 5m/15m session window", group="Context", tooltip="Count bars from the session open only (Aether fetches period=1d for 5m/15m), so the first 3 bars of each session show nothing.")
+showAll      = input.bool(false, "Show every match (ignore precedence)", group="Context")
+showBullEng  = input.bool(true, "Bullish Engulfing", group="Patterns")
+showBearEng  = input.bool(true, "Bearish Engulfing", group="Patterns")
+showDoji     = input.bool(true, "Doji", group="Patterns")
+showInside   = input.bool(true, "Inside Bar", group="Patterns")
+showNR       = input.bool(true, "NR4", group="Patterns")
+showTable    = input.bool(true, "Show latest-bar result table", group="Display")
+
+// ---- Frame length (Aether's len(df) >= 4 guard) ----
+tz = "America/New_York"
+newSession = na(time[1]) or dayofmonth(time, tz) != dayofmonth(time[1], tz)
+var int sessBars = 0
+sessBars := newSession ? 1 : sessBars + 1
+int frameLen = sessWindow ? sessBars : bar_index + 1
+bool enoughBars = frameLen >= minBars and frameLen >= nrLen
+
+// ---- Raw rules (bool only, na inputs on early bars resolve to false) ----
+float rng = high - low
+bool bullEngRaw = close[1] < open[1] and close > open and open <= close[1] and close >= open[1]
+bool bearEngRaw = close[1] > open[1] and close < open and open >= close[1] and close <= open[1]
+bool dojiRaw    = rng > 0 and math.abs(close - open) / rng <= dojiRatio
+bool insideRaw  = high <= high[1] and low >= low[1]
+float priorMinRng = ta.lowest(rng, nrLen - 1)[1]
+bool nrRaw      = not na(priorMinRng) and rng < priorMinRng
+
+bool bullEngM = enoughBars and bullEngRaw
+bool bearEngM = enoughBars and bearEngRaw
+bool dojiM    = enoughBars and dojiRaw
+bool insideM  = enoughBars and insideRaw
+bool nrM      = enoughBars and nrRaw
+
+// ---- Aether precedence: first match wins ----
+bool isBullEng = bullEngM
+bool isBearEng = not isBullEng and bearEngM
+bool isDoji    = not bullEngM and not bearEngM and dojiM
+bool isInside  = not bullEngM and not bearEngM and not dojiM and insideM
+bool isNR      = not bullEngM and not bearEngM and not dojiM and not insideM and nrM
+
+bool fBullEng = showBullEng and (showAll ? bullEngM : isBullEng)
+bool fBearEng = showBearEng and (showAll ? bearEngM : isBearEng)
+bool fDoji    = showDoji    and (showAll ? dojiM    : isDoji)
+bool fInside  = showInside  and (showAll ? insideM  : isInside)
+bool fNR      = showNR      and (showAll ? nrM      : isNR)
+
+// ---- Markers ----
+color bullCol = color.new(color.teal, 0)
+color bearCol = color.new(color.red, 0)
+color neuCol  = color.new(color.gray, 0)
+plotshape(fBullEng, "Bullish Engulfing", shape.triangleup,   location.belowbar, bullCol, text="Bull Engulf", textcolor=bullCol, size=size.small)
+plotshape(fBearEng, "Bearish Engulfing", shape.triangledown, location.abovebar, bearCol, text="Bear Engulf", textcolor=bearCol, size=size.small)
+plotshape(fDoji,    "Doji",              shape.diamond,      location.abovebar, neuCol,  text="Doji",        textcolor=neuCol,  size=size.tiny)
+plotshape(fInside,  "Inside Bar",        shape.square,       location.belowbar, neuCol,  text="Inside",      textcolor=neuCol,  size=size.tiny)
+plotshape(fNR,      "NR4",               shape.circle,       location.belowbar, color.new(color.orange, 0), text="NR4", textcolor=color.new(color.orange, 0), size=size.tiny)
+
+// ---- Alerts (one per pattern, precedence-respecting) ----
+alertcondition(isBullEng, "Aether Bullish Engulfing", "Aether: Bullish Engulfing on {{ticker}} {{interval}} close={{close}}")
+alertcondition(isBearEng, "Aether Bearish Engulfing", "Aether: Bearish Engulfing on {{ticker}} {{interval}} close={{close}}")
+alertcondition(isDoji,    "Aether Doji",              "Aether: Doji on {{ticker}} {{interval}} close={{close}}")
+alertcondition(isInside,  "Aether Inside Bar",        "Aether: Inside Bar on {{ticker}} {{interval}} close={{close}}")
+alertcondition(isNR,      "Aether NR4",               "Aether: NR4 on {{ticker}} {{interval}} close={{close}}")
+
+// ---- Latest-bar readout (what Aether's "Candlestick Pattern" card shows) ----
+string resultName = isBullEng ? "Bullish Engulfing" : isBearEng ? "Bearish Engulfing" : isDoji ? "Doji" : isInside ? "Inside Bar" : isNR ? "NR4" : "No Clear Pattern"
+color resultCol = isBullEng ? bullCol : isBearEng ? bearCol : neuCol
+var table tbl = table.new(position.top_right, 1, 2, bgcolor=color.new(color.black, 20), border_width=1)
+if showTable and barstate.islast
+    table.cell(tbl, 0, 0, "Aether pattern (latest bar)", text_color=color.white, text_size=size.small)
+    table.cell(tbl, 0, 1, resultName, text_color=resultCol, text_size=size.normal)

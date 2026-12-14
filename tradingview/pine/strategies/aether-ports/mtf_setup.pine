@@ -1,0 +1,554 @@
+//@version=6
+// Aether multi-timeframe setup, port of aether/analysis/mtf_strategy.py (commit 2dbb85c).
+//
+// SOURCE FUNCTIONS
+//   resample_to_4h, _trend_4h, _pullback_30m, _structure_shift_5m, tape_proxy_5m,
+//   evaluate_setup, evaluate_setup_trade, backtest_setup.
+//   Dependencies ported: indicators.calculate_indicators (SMA_50, ATR, VWAP, vol_sma_20,
+//   vol_ratio), indicators.get_trend, trendlines.detect_recent_trendlines / fit_trendlines /
+//   _optimize_slope (support side only), trendlines.detect_swing_points,
+//   patterns.detect_candlestick_pattern (bullish engulfing only, the only "bull" result),
+//   volume_profile.build_volume_profile + nearest_hvn_above.
+//
+// LONG ONLY. A signal fires on a 5m bar when all four stages pass:
+//   1. 4H trend: linear-regression slope of the last 20 4H closes / their mean > 0.001
+//      AND last 4H close > SMA(50) of 4H closes (needs 50 4H bars; MIN_BARS_4H = 20 only
+//      gates the stage, so the SMA is the real warm-up).
+//   2. 30m pullback: support = trendline support (fit on the 30 completed 30m bars before the
+//      latest one, log space, projected one bar forward). Zone = support +/- 0.5 * ATR14(30m).
+//      Latest completed 30m close inside the zone AND max High of the last 40 30m bars
+//      > support * 1.02.
+//   3. 5m structure shift: ATR(14)-threshold zigzag over all 5m history; close > the swing
+//      high that preceded the most recent confirmed swing low.
+//   4. Tape proxy: the 5 bars before the signal bar have non-expanding ranges
+//      (each <= previous * 1.05) and mean vol_ratio < 1.0, AND the signal bar has
+//      vol_ratio > 1.2 with close > VWAP, OR is a bullish engulfing candle.
+//   Entry = signal close. Stop = that swing low. Target = lowest high-volume node >= entry
+//   from a 24-bin volume profile of the last 60 completed 30m bars; fallback = 5m VWAP.
+//   Skipped unless entry - stop > 0 and target - entry > 0.
+//
+// REPLICATED EXACTLY
+//   - Indicators: ATR = SMA(14) of true range (not RMA); VWAP = session-anchored, close-weighted;
+//     vol_ratio = volume / SMA(volume, 20); SMA_50 on 4H closes.
+//   - 30m completeness: Aether keeps 30m bars with start <= ts - 30m (ts = 5m bar OPEN time).
+//     So inside each 30m bucket only the previous, fully closed 30m bars are used (the 30m
+//     bar that closes at the same moment as the signal bar is NOT used yet). The script builds
+//     the 30m bars from the 5m bars and pushes a bucket when the next one starts: same set.
+//   - 4H buckets: resample_to_4h buckets the yfinance 1h bars (09:30, 10:30, ... 15:30) by
+//     the 1h bar's START time, into 4h steps measured in absolute time from local midnight of
+//     the first day of the 60-day fetch. TradingView's session-aligned 4H bars do not match,
+//     so 4H closes are built here from the 5m bars. Pandas keeps the step fixed in UTC, so the
+//     ET buckets shift when DST changes inside the window:
+//        "UTC-4 anchor" (fetch started in EDT): EDT buckets 08:00/12:00 -> {09:30-12:30}, {12:30-16:00};
+//                                               EST buckets 07:00/11:00/15:00 -> 3 per day.
+//        "UTC-5 anchor" (fetch started in EST): EST 08:00/12:00; EDT 09:00/13:00.
+//     Default UTC-4 matches an Aether run on 2026-12-06 (60-day window began in October, EDT).
+//   - 4H completeness (Aether's rule): a 4H bucket labeled L is used once ts >= L + 4h. The
+//     bucket's last 1h bar starts before L + 4h but ENDS up to 30 min later (e.g. the 11:30
+//     bar sits in the 08:00 bucket), so for the 5m bars at 12:00-12:20 ET Aether already uses
+//     that bucket's final 12:30 close: a look-ahead leak in Aether. "Aether" mode reproduces it
+//     with request.security("60", close, lookahead_on), which returns the current 1h bar's
+//     FINAL close (the only way to see that future value in Pine). "Strict" mode drops the leak:
+//     the bucket is only used once its last 5m bar has closed. Use Strict for the long backtest.
+//   - Simulation (evaluate_setup_trade / backtest_setup): entry at the signal bar close; from the
+//     next bar, close >= target -> exit (checked first), else close <= stop -> exit, else time exit
+//     at the close of bar entry + max_holding_bars. NO session-end exit: Aether holds overnight
+//     (60 x 5m bars spans the close whenever entry is after 11:00). One trade at a time; the scan
+//     resumes on the bar after the exit bar.
+//   - Missing data handled as Aether does in this module (not the generic skip rule): NaN
+//     vol_ratio fails the volume tests; NaN VWAP is skipped in the reversal test and in the
+//     target fallback (-> entry, then rejected as reward <= 0); NaN 30m ATR -> 0.5% of support.
+//
+// APPROXIMATED
+//   - Exit prices: Aether books exits AT the stop/target level; Pine closes at the bar close (the
+//     same bar). Entries/exit bars match; P&L does not. The table shows Aether's own ledger
+//     (level fills, return_pct rounded to 2 dp, compounded) for direct comparison.
+//   - Zigzag swings are path-dependent on where the data starts (Aether: first bar of its 60-day
+//     5m fetch). Set "Swing detector start" to that bar for an exact match; otherwise early swings
+//     can differ until the two zigzags sync (usually within a few swings).
+//   - Volume: TradingView's feed differs from yfinance's consolidated volume, which moves
+//     vol_ratio, VWAP and the volume profile (HVN targets). 30m/1h/4h bars are built from TV 5m bars.
+//   - detect_support_resistance fallback not ported: it is unreachable with defaults (needs 40
+//     30m bars, while the trendline path wins from 31), so the stage simply fails below 31 bars.
+//   - resample_to_4h's "drop zero-volume bucket" filter not ported (never triggers on SPY RTH).
+//   - Aether force-closes a still-open trade at the last bar of its data; Pine leaves it open.
+//   - Float summation order (numpy lstsq/pairwise sums vs sequential loops), ~1e-15 relative.
+//
+// CHART SETUP
+//   AMEX:SPY, 5-minute, regular trading hours only (extended hours OFF; the script assumes RTH
+//   bars). To reproduce an Aether run: set "Entries from/until" to Aether's window_start/
+//   window_end and "Swing detector start" to Aether's first 5m bar; keep "Aether" completeness
+//   and close exits. For the long backtest: Strict completeness.
+strategy("Aether MTF setup (4H trend / 30m pullback / 5m shift / tape proxy)", shorttitle="Aether MTF", overlay=true, process_orders_on_close=true, initial_capital=100000, default_qty_type=strategy.fixed, default_qty_value=100, commission_value=0, slippage=0, pyramiding=0, max_bars_back=500)
+
+// ── Inputs (Aether names and defaults) ──
+closeExits  = input.bool(true, "Exits on bar closes (Aether match); off = Pine intrabar stop/limit")
+maxHold     = input.int(60, "max_holding_bars", minval=1)
+h4Complete  = input.string("Strict (all bars closed)", "4H bar counts as complete", options=["Aether (label + 4h, leaks)", "Strict (all bars closed)"])  // Strict = Aether since commit 343e497
+h4Anchor    = input.string("ET wall clock 08:00/12:00", "4H bucket anchor (resample origin=start_day)", options=["UTC-4 anchor", "UTC-5 anchor", "ET wall clock 08:00/12:00"])  // ET wall clock = Aether since 343e497
+min4h       = input.int(20, "MIN_BARS_4H", minval=1)
+min30m      = input.int(30, "MIN_BARS_30M", minval=1)
+min5m       = input.int(20, "MIN_BARS_5M", minval=1)
+absLb       = input.int(5, "ABSORPTION_LOOKBACK", minval=1, maxval=100)
+tlLookback  = input.int(30, "TRENDLINE_LOOKBACK", minval=2, maxval=39)
+swingAtrLen = input.int(14, "SWING_ATR_LOOKBACK", minval=1, maxval=200)
+vpLookback  = input.int(60, "volume profile lookback (DEFAULT_LOOKBACK)", minval=5, maxval=200)
+vpBins      = input.int(24, "volume profile num_bins (DEFAULT_NUM_BINS)", minval=2, maxval=200)
+startT      = input.time(timestamp("01 Jan 2000 00:00 +0000"), "Entries from (Aether window_start)")
+endT        = input.time(timestamp("01 Jan 2100 00:00 +0000"), "Entries until (Aether window_end)")
+swingStart  = input.time(timestamp("01 Jan 2000 00:00 +0000"), "Swing detector start (Aether first 5m bar)")
+
+// Fixed in Aether code, not parameters: trend window 20 / threshold 0.001 / SMA 50 (4H),
+// ATR 14 (30m), zone +/- 0.5 ATR, run-up 2% over 40 bars, range tolerance 1.05,
+// vol_ratio thresholds 1.0 / 1.2, vol SMA 20.
+int CAP30 = 220
+int CAP4  = 120
+int H4    = 4 * 3600000
+
+tz = "America/New_York"
+int mins = (hour(time, tz) - 9) * 60 + (minute(time, tz) - 30)
+bool inSession = mins >= 0 and mins < 390
+
+// ── Helpers ──
+tailAvg(array<float> a, int n) =>
+    int sz = a.size()
+    float s = 0.0
+    for k = sz - n to sz - 1
+        s += a.get(k)
+    s / n
+
+tailMax(array<float> a, int n) =>
+    int sz = a.size()
+    int st = math.max(0, sz - n)
+    float m = a.get(st)
+    for k = st to sz - 1
+        m := math.max(m, a.get(k))
+    m
+
+// indicators.get_trend: np.polyfit slope of the last n closes / their mean
+slopeNorm(array<float> a, int n) =>
+    int st = a.size() - n
+    float xm = (n - 1) / 2.0
+    float ym = 0.0
+    for k = 0 to n - 1
+        ym += a.get(st + k)
+    ym := ym / n
+    float sxy = 0.0
+    float sxx = 0.0
+    for k = 0 to n - 1
+        float dx = k - xm
+        sxy += dx * (a.get(st + k) - ym)
+        sxx += dx * dx
+    (sxy / sxx) / ym
+
+// trendlines._check_trend_line, support side
+checkSupport(int pivot, float slope, array<float> y) =>
+    float intercept = -slope * pivot + y.get(pivot)
+    float err = 0.0
+    bool bad = false
+    for k = 0 to y.size() - 1
+        float d = slope * k + intercept - y.get(k)
+        if d > 1e-5
+            bad := true
+            break
+        err += d * d
+    bad ? -1.0 : err
+
+// trendlines._optimize_slope, support side
+optimizeSupport(int pivot, float initSlope, array<float> y) =>
+    float slopeUnit = (y.max() - y.min()) / y.size()
+    float minStep = 0.0001
+    float currStep = 1.0
+    float bestSlope = initSlope
+    float bestErr = checkSupport(pivot, initSlope, y)
+    float outSlope = 0.0
+    float outInt = y.get(pivot)
+    if bestErr >= 0.0
+        bool getDerivative = true
+        float derivative = 0.0
+        int guard = 0
+        while currStep > minStep and guard < 100000
+            guard += 1
+            bool stop = false
+            if getDerivative
+                float testErr = checkSupport(pivot, bestSlope + slopeUnit * minStep, y)
+                derivative := testErr - bestErr
+                if testErr < 0.0
+                    testErr := checkSupport(pivot, bestSlope - slopeUnit * minStep, y)
+                    derivative := bestErr - testErr
+                if testErr < 0.0
+                    stop := true
+                else
+                    getDerivative := false
+            if stop
+                break
+            float testSlope = derivative > 0.0 ? bestSlope - slopeUnit * currStep : bestSlope + slopeUnit * currStep
+            float tErr = checkSupport(pivot, testSlope, y)
+            if tErr < 0.0 or tErr >= bestErr
+                currStep *= 0.5
+            else
+                bestErr := tErr
+                bestSlope := testSlope
+                getDerivative := true
+        outSlope := bestSlope
+        outInt := -bestSlope * pivot + y.get(pivot)
+    [outSlope, outInt]
+
+// detect_recent_trendlines(...)["projected_support"]: fit on bars [-(lb+1):-1], project to x = lb
+projectedSupport(array<float> lA, array<float> cA, int lb) =>
+    int s0 = cA.size() - 1 - lb
+    array<float> yl = array.new<float>()
+    array<float> yc = array.new<float>()
+    for k = 0 to lb - 1
+        yl.push(math.log(lA.get(s0 + k)))
+        yc.push(math.log(cA.get(s0 + k)))
+    float xm = (lb - 1) / 2.0
+    float ym = yc.avg()
+    float sxy = 0.0
+    float sxx = 0.0
+    for k = 0 to lb - 1
+        sxy += (k - xm) * (yc.get(k) - ym)
+        sxx += (k - xm) * (k - xm)
+    float lsSlope = sxy / sxx
+    float lsInt = ym - lsSlope * xm
+    int piv = 0
+    float loMin = na
+    for k = 0 to lb - 1
+        float dl = yl.get(k) - (lsSlope * k + lsInt)
+        if na(loMin) or dl < loMin
+            loMin := dl
+            piv := k
+    [sS, sI] = optimizeSupport(piv, lsSlope, yl)
+    math.exp(sS * lb + sI)
+
+// volume_profile.build_volume_profile(...)["hvns"]
+profileHvns(array<float> hA, array<float> lA, array<float> cA, array<float> vA, int lookback, int nb) =>
+    array<float> out = array.new<float>()
+    int sz = cA.size()
+    int st = math.max(0, sz - lookback)
+    float lo = lA.get(st)
+    float hi = hA.get(st)
+    for k = st to sz - 1
+        lo := math.min(lo, lA.get(k))
+        hi := math.max(hi, hA.get(k))
+    if hi > lo
+        float step = (hi - lo) / nb
+        array<float> edges = array.new<float>()
+        for e = 0 to nb
+            edges.push(e == nb ? hi : e * step + lo)   // np.linspace
+        array<float> vb = array.new<float>(nb, 0.0)
+        for k = st to sz - 1
+            float tp = (hA.get(k) + lA.get(k) + cA.get(k)) / 3
+            int cnt = 0                                 // np.digitize(right=False) - 1, clipped
+            for e = 0 to nb
+                if edges.get(e) <= tp
+                    cnt += 1
+            int b = math.min(math.max(cnt - 1, 0), nb - 1)
+            vb.set(b, vb.get(b) + vA.get(k))
+        float tot = vb.sum()
+        if tot > 0
+            float meanV = tot / nb
+            for b = 0 to nb - 1
+                float vbB = vb.get(b)
+                float left = b > 0 ? vb.get(b - 1) : -1.0
+                float right = b < nb - 1 ? vb.get(b + 1) : -1.0
+                if vbB > meanV and vbB >= left and vbB >= right
+                    out.push((edges.get(b) + edges.get(b + 1)) / 2)
+    out
+
+// ── 5m indicators (analysis/indicators.py formulas) ──
+float vwapA     = ta.vwap(close)
+float volSma20  = ta.sma(volume, 20)
+float volRatio  = volume / volSma20
+float atrSwing  = ta.sma(ta.tr(true), swingAtrLen)
+float rng       = high - low
+// FINAL close of the 1h bar containing this 5m bar (future value on historical bars).
+// Used only in "Aether" 4H mode to reproduce Aether's 4H leak; see header.
+float h1FinalClose = request.security(syminfo.tickerid, "60", close, lookahead = barmerge.lookahead_on)
+
+var int i5 = -1          // position in Aether's df_5m (0-based)
+if inSession
+    i5 += 1
+
+// ── 30m bars built from 5m; pushed when the next 30m bucket starts ──
+var array<float> h30  = array.new<float>()
+var array<float> l30  = array.new<float>()
+var array<float> c30  = array.new<float>()
+var array<float> v30  = array.new<float>()
+var array<float> tr30 = array.new<float>()
+var int n30 = 0
+var int cur30Id = na
+var float a30H = na
+var float a30L = na
+var float a30C = na
+var float a30V = na
+bool new30 = false
+
+int id30 = time - (mins % 30) * 60000
+if inSession
+    if not na(cur30Id) and id30 != cur30Id
+        float prevC = c30.size() > 0 ? c30.last() : na
+        float trV = na(prevC) ? a30H - a30L : math.max(a30H - a30L, math.abs(a30H - prevC), math.abs(a30L - prevC))
+        h30.push(a30H)
+        l30.push(a30L)
+        c30.push(a30C)
+        v30.push(a30V)
+        tr30.push(trV)
+        n30 += 1
+        if c30.size() > CAP30
+            h30.shift()
+            l30.shift()
+            c30.shift()
+            v30.shift()
+            tr30.shift()
+        new30 := true
+    if na(cur30Id) or id30 != cur30Id
+        cur30Id := id30
+        a30H := high
+        a30L := low
+        a30C := close
+        a30V := nz(volume)
+    else
+        a30H := math.max(a30H, high)
+        a30L := math.min(a30L, low)
+        a30C := close
+        a30V += nz(volume)
+
+// ── Stage 2: 30m pullback (constant within a 30m bucket; recomputed on each push) ──
+var bool p30Ok = false
+var float supPx = na
+var float zoneLo = na
+var float zoneHi = na
+var array<float> hvns = array.new<float>()
+if new30
+    p30Ok := false
+    supPx := na
+    zoneLo := na
+    zoneHi := na
+    if n30 >= min30m and n30 >= tlLookback + 1
+        supPx := projectedSupport(l30, c30, tlLookback)
+        float atr30 = n30 >= 14 ? tailAvg(tr30, 14) : na
+        float atrUse = na(atr30) ? supPx * 0.005 : atr30
+        zoneLo := supPx - 0.5 * atrUse
+        zoneHi := supPx + 0.5 * atrUse
+        float recentHigh = tailMax(h30, 40)
+        float lastC = c30.last()
+        p30Ok := lastC >= zoneLo and lastC <= zoneHi and recentHigh > supPx * 1.02
+    hvns := n30 >= 5 ? profileHvns(h30, l30, c30, v30, vpLookback, vpBins) : array.new<float>()
+
+// ── 4H closes built from 5m, bucketed by the 1h bar's start time ──
+var array<float> c4 = array.new<float>()
+var int n4 = 0
+var int cur4Id = na
+var float cur4C = na
+
+int h1StartMs = time - (mins % 60) * 60000
+int b4Id = 0
+int b4End = 0
+if h4Anchor == "ET wall clock 08:00/12:00"
+    int h1LocalMin = 570 + (mins - mins % 60)
+    int slot = int(math.floor(h1LocalMin / 240))
+    b4Id := (year(time, tz) * 10000 + month(time, tz) * 100 + dayofmonth(time, tz)) * 10 + slot
+    b4End := h1StartMs + ((slot + 1) * 240 - h1LocalMin) * 60000
+else
+    int offMs = h4Anchor == "UTC-4 anchor" ? 0 : 3600000
+    int k4 = int(math.floor((h1StartMs - offMs) / H4))
+    b4Id := k4
+    b4End := (k4 + 1) * H4 + offMs
+
+if inSession
+    if not na(cur4Id) and b4Id != cur4Id
+        c4.push(cur4C)
+        n4 += 1
+        if c4.size() > CAP4
+            c4.shift()
+    cur4Id := b4Id
+    cur4C := close
+
+// Current bucket joins d4 once ts >= label + 4h. In that state the current 1h bar is the
+// bucket's last one. Aether mode uses its final close (the leak); Strict waits for its last 5m bar.
+bool aether4 = h4Complete == "Aether (label + 4h, leaks)"
+bool lastBarOf1h = (mins + 5) % 60 == 0 or mins == 385
+bool addVirt = inSession and time >= b4End and (aether4 or lastBarOf1h)
+float virtC = aether4 ? h1FinalClose : close
+
+// ── Stage 1: 4H trend ──
+array<float> s4 = c4.copy()
+if addVirt
+    s4.push(virtC)
+int n4Eff = n4 + (addVirt ? 1 : 0)
+bool trendOk = false
+float trendSlope = na
+float sma50x4 = na
+if inSession and n4Eff >= min4h and s4.size() >= 20
+    trendSlope := slopeNorm(s4, 20)
+    sma50x4 := n4Eff >= 50 and s4.size() >= 50 ? tailAvg(s4, 50) : na
+    bool above50 = not na(sma50x4) and s4.last() > sma50x4
+    trendOk := trendSlope > 0.001 and above50
+
+// ── Stage 3: 5m swing zigzag (incremental detect_swing_points) and structure shift ──
+var bool upMove = true
+var float pendMax = na
+var float pendMin = na
+var float lastSwingHigh = na
+var float swingLow = na
+var float priorHigh = na
+var int z5 = -1          // bar index inside the zigzag's own window
+if inSession and time >= swingStart
+    z5 += 1
+    if z5 >= swingAtrLen
+        if na(pendMax)
+            pendMax := high
+            pendMin := low
+        if upMove
+            if high > pendMax
+                pendMax := high
+            else if low < pendMax - atrSwing
+                lastSwingHigh := pendMax
+                upMove := false
+                pendMin := low
+        else
+            if low < pendMin
+                pendMin := low
+            else if high > pendMin + atrSwing
+                swingLow := pendMin
+                priorHigh := lastSwingHigh   // the swing high just before this low
+                upMove := true
+                pendMax := high
+
+bool structOk = inSession and i5 + 1 >= min5m and not na(swingLow) and not na(priorHigh) and close > priorHigh
+
+// ── Stage 4: tape proxy ──
+bool tapeOk = false
+if inSession and i5 + 1 >= absLb + 2
+    bool shrinking = absLb >= 2
+    if absLb >= 2
+        for k = 1 to absLb - 1
+            if not (rng[k] <= rng[k + 1] * 1.05)
+                shrinking := false
+    float vrSum = 0.0
+    int vrCnt = 0
+    for k = 1 to absLb
+        float vr = volRatio[k]
+        if not na(vr)
+            vrSum += vr
+            vrCnt += 1
+    bool belowAvgVol = vrCnt > 0 and vrSum / vrCnt < 1.0
+    bool revVolOk = not na(volRatio) and volRatio > 1.2 and (na(vwapA) or close > vwapA)
+    bool bullEngulf = close[1] < open[1] and close > open and open <= close[1] and close >= open[1]
+    tapeOk := shrinking and belowAvgVol and (revVolOk or bullEngulf)
+
+// ── evaluate_setup ──
+int warmup = math.max(min5m, absLb + 2)
+bool scanOk = inSession and i5 >= warmup and n30 >= min30m and n4Eff >= min4h
+bool allOk = scanOk and trendOk and p30Ok and structOk and tapeOk
+float tgtCand = na
+bool tgtFallback = false
+if allOk
+    float best = na
+    for p in hvns
+        if p >= close and (na(best) or p < best)
+            best := p
+    tgtCand := best
+    if na(tgtCand)
+        tgtFallback := true
+        tgtCand := na(vwapA) ? close : vwapA
+bool setupValid = allOk and close - swingLow > 0 and tgtCand - close > 0
+
+// ── evaluate_setup_trade / backtest_setup ──
+var bool inTrade = false
+var int entryI = -1
+var int lastExitI = -1
+var float entryPx = na
+var float stopPx = na
+var float tgtPx = na
+var int lTrades = 0
+var int lClosed = 0
+var int lWins = 0
+var float lEquity = 1.0
+var float lRrSum = 0.0
+
+if inTrade and inSession and i5 > entryI
+    int held = i5 - entryI
+    if closeExits
+        string why = ""
+        float xPx = na
+        if close >= tgtPx
+            why := "target"
+            xPx := tgtPx
+        else if close <= stopPx
+            why := "stop"
+            xPx := stopPx
+        else if held >= maxHold
+            why := "time_exit"
+            xPx := close
+        if why != ""
+            strategy.close("L", comment=why)
+            float ret = math.round((xPx - entryPx) / entryPx * 100, 2)
+            lEquity *= 1 + ret / 100
+            lClosed += 1
+            if ret > 0
+                lWins += 1
+            inTrade := false
+            lastExitI := i5
+    else
+        if strategy.position_size == 0
+            inTrade := false
+            lastExitI := i5
+        else if held >= maxHold
+            strategy.close("L", comment="time_exit")
+            inTrade := false
+            lastExitI := i5
+
+bool inWindow = time >= startT and time <= endT
+if setupValid and inWindow and not inTrade and i5 > lastExitI
+    entryPx := math.round(close, 4)
+    stopPx := math.round(swingLow, 4)
+    tgtPx := math.round(tgtCand, 4)
+    entryI := i5
+    inTrade := true
+    lTrades += 1
+    lRrSum += math.round((tgtCand - close) / (close - swingLow), 2)
+    strategy.entry("L", strategy.long, comment=tgtFallback ? "mtf vwap-tgt" : "mtf hvn-tgt")
+    if not closeExits
+        strategy.exit("X", "L", stop=stopPx, limit=tgtPx, comment_profit="target", comment_loss="stop")
+
+// ── Display ──
+plot(vwapA, "VWAP (close-weighted)", color.orange)
+plot(zoneHi, "30m demand zone high", color.new(color.teal, 30), style=plot.style_linebr)
+plot(zoneLo, "30m demand zone low", color.new(color.teal, 30), style=plot.style_linebr)
+plot(inTrade ? stopPx : na, "Stop", color.red, style=plot.style_linebr, linewidth=2)
+plot(inTrade ? tgtPx : na, "Target", color.green, style=plot.style_linebr, linewidth=2)
+plotshape(setupValid, "setup_valid (any bar)", shape.triangleup, location.belowbar, color.new(color.lime, 0), size=size.tiny)
+
+plot(trendOk ? 1 : 0, "stage trend_4h", display=display.data_window)
+plot(p30Ok ? 1 : 0, "stage pullback_30m", display=display.data_window)
+plot(structOk ? 1 : 0, "stage structure_shift_5m", display=display.data_window)
+plot(tapeOk ? 1 : 0, "stage tape_proxy_5m", display=display.data_window)
+plot(trendSlope, "4H normalized slope", display=display.data_window)
+plot(sma50x4, "4H SMA50", display=display.data_window)
+plot(addVirt ? virtC : (c4.size() > 0 ? c4.last() : na), "4H last close used", display=display.data_window)
+plot(n4Eff, "4H bars available", display=display.data_window)
+plot(supPx, "30m projected support", display=display.data_window)
+plot(priorHigh, "5m prior swing high", display=display.data_window)
+plot(swingLow, "5m swing low (stop)", display=display.data_window)
+plot(volRatio, "vol_ratio", display=display.data_window)
+
+var table tbl = table.new(position.top_right, 2, 7, bgcolor=color.new(color.black, 15), border_width=1)
+if barstate.islast
+    bool ledgerOn = closeExits
+    float winRate = lClosed > 0 ? math.round(lWins * 100.0 / lClosed, 1) : 0.0
+    table.cell(tbl, 0, 0, "Aether ledger (level fills)", text_color=color.white)
+    table.cell(tbl, 1, 0, ledgerOn ? "" : "n/a: intrabar mode", text_color=color.yellow)
+    table.cell(tbl, 0, 1, "num_trades", text_color=color.white)
+    table.cell(tbl, 1, 1, str.tostring(lTrades), text_color=color.white)
+    table.cell(tbl, 0, 2, "wins / losses", text_color=color.white)
+    table.cell(tbl, 1, 2, str.tostring(lWins) + " / " + str.tostring(lClosed - lWins), text_color=color.white)
+    table.cell(tbl, 0, 3, "win_rate %", text_color=color.white)
+    table.cell(tbl, 1, 3, str.tostring(winRate), text_color=color.white)
+    table.cell(tbl, 0, 4, "total_return_pct", text_color=color.white)
+    table.cell(tbl, 1, 4, str.tostring(math.round((lEquity - 1) * 100, 1)), text_color=color.white)
+    table.cell(tbl, 0, 5, "avg_rr", text_color=color.white)
+    table.cell(tbl, 1, 5, str.tostring(lTrades > 0 ? math.round(lRrSum / lTrades, 2) : 0.0), text_color=color.white)
+    table.cell(tbl, 0, 6, "chart session", text_color=color.white)
+    table.cell(tbl, 1, 6, syminfo.session == session.extended ? "EXTENDED: switch to RTH" : "RTH ok", text_color=syminfo.session == session.extended ? color.red : color.white)

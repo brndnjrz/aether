@@ -1,0 +1,122 @@
+//@version=6
+// Aether ORBC, full default config (analysis/orbc_strategy.py ORBCConfig defaults, commit 8e1cbae):
+// 15-min opening range, confirm on 2nd close falling through to 3rd if a filter blocks,
+// entries 09:45 through the bar starting 11:00, volume/VWAP/ATR filters on, stop at the
+// opposite side of the range, target 2R, one signal per session, exit at session end.
+// Indicators replicate analysis/indicators.py: ATR = SMA(14) of true range (not Pine's RMA),
+// VWAP = session-anchored, close-weighted (not hlc3).
+// Volume baseline "time_of_day" replicates add_time_of_day_volume(): mean volume at the same
+// ET clock time over the prior N sessions (strictly prior), na until min sessions exist.
+// A filter whose input is unavailable is skipped, not failed (Aether convention).
+// Verified 2026-12-06: with require_volume off, entries match Aether exactly (57/57 on 60 sessions).
+// With the time-of-day baseline on: 27 identical entries, 34 of ~40 sessions shared; the rest are
+// volume-feed differences (TradingView single-venue vs yfinance consolidated), not logic.
+strategy("Aether ORBC full (default config)", overlay=true, process_orders_on_close=true, initial_capital=100000, default_qty_type=strategy.fixed, default_qty_value=100, commission_value=0, slippage=0, pyramiding=0)
+
+closeExits   = input.bool(true, "Exits on bar closes (Aether match)")
+rr           = input.float(2.0, "target_rr")
+confirmN     = input.int(2, "confirmation_closes")
+confirmMax   = input.int(3, "max_confirmation_closes")
+useVolume    = input.bool(true, "require_volume")
+volMult      = input.float(1.0, "volume_multiple")
+volBaseline  = input.string("time_of_day", "volume_baseline", options=["time_of_day", "rolling_20"])
+volLookback  = input.int(10, "volume_lookback_sessions")
+volMinSess   = input.int(5, "volume_min_sessions")
+useVwap      = input.bool(true, "require_vwap")
+useAtr       = input.bool(true, "require_atr")
+atrMult      = input.float(0.5, "atr_multiple")
+allowLong    = input.bool(true, "allow_long")
+allowShort   = input.bool(true, "allow_short")
+
+tz = "America/New_York"
+mins = (hour(time, tz) - 9) * 60 + (minute(time, tz) - 30)
+inSession = mins >= 0 and mins < 390
+newDay = na(time[1]) or dayofmonth(time, tz) != dayofmonth(time[1], tz)
+lastBar = session.islastbar_regular or mins == 385
+
+atrA   = ta.sma(ta.tr(true), 14)
+sma20  = ta.sma(volume, 20)
+vwapA  = ta.vwap(close)
+
+// Time-of-day volume history: one list of recent volumes per 5-minute clock slot
+type VolHist
+    array<float> vals
+
+var map<int, VolHist> todHist = map.new<int, VolHist>()
+float todAvg = na
+if inSession
+    int slot = int(math.floor(mins / 5.0))
+    VolHist h = todHist.get(slot)
+    if na(h)
+        h := VolHist.new(array.new<float>())
+        todHist.put(slot, h)
+    if h.vals.size() >= volMinSess
+        todAvg := h.vals.avg()
+    if barstate.isconfirmed
+        h.vals.push(volume)
+        if h.vals.size() > volLookback
+            h.vals.shift()
+
+volAvg = volBaseline == "time_of_day" ? todAvg : sma20
+
+var float orH = na
+var float orL = na
+var int count = 0
+var int dir = 0
+var bool done = false
+var float stopPx = na
+var float tgtPx = na
+var int tradeDir = 0
+var int entryBar = -1
+
+if newDay
+    orH := na
+    orL := na
+    count := 0
+    dir := 0
+    done := false
+
+if inSession and mins < 15
+    orH := na(orH) ? high : math.max(orH, high)
+    orL := na(orL) ? low : math.min(orL, low)
+
+canScan = inSession and mins >= 15 and mins <= 90 and not done and not na(orH) and orH > orL
+if canScan
+    int d = close > orH ? 1 : close < orL ? -1 : 0
+    if d == 0
+        count := 0
+        dir := 0
+    else if d != dir
+        dir := d
+        count := 1
+    else
+        count += 1
+    allowed = d == 1 ? allowLong : d == -1 ? allowShort : false
+    if count >= confirmN and count <= confirmMax and allowed and strategy.position_size == 0
+        volOk  = not useVolume or na(volAvg) or volAvg <= 0 or na(volume) or volume / volAvg > volMult
+        vwapOk = not useVwap or na(vwapA) or (d == 1 ? close > vwapA : close < vwapA)
+        atrOk  = not useAtr or na(atrA) or atrA <= 0 or (orH - orL) > atrMult * atrA
+        if volOk and vwapOk and atrOk
+            done := true
+            tradeDir := d
+            stopPx := d == 1 ? orL : orH
+            tgtPx := close + d * rr * math.abs(close - stopPx)
+            entryBar := bar_index
+            if d == 1
+                strategy.entry("L", strategy.long, comment="long")
+            else
+                strategy.entry("S", strategy.short, comment="short")
+            if not closeExits
+                strategy.exit("X", d == 1 ? "L" : "S", stop=stopPx, limit=tgtPx, comment_profit="target", comment_loss="stop")
+
+if strategy.position_size != 0 and bar_index > entryBar
+    if closeExits and (close - tgtPx) * tradeDir >= 0
+        strategy.close_all(comment="target")
+    else if closeExits and (close - stopPx) * tradeDir <= 0
+        strategy.close_all(comment="stop")
+    else if lastBar
+        strategy.close_all(comment="session_end")
+
+plot(orH, "OR high", color.green, style=plot.style_linebr)
+plot(orL, "OR low", color.red, style=plot.style_linebr)
+plot(vwapA, "VWAP (close-weighted)", color.orange)

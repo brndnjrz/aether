@@ -56,6 +56,16 @@ DT_VOL_ABOVE_AVG_RATIO = 1.5   # above-average participation
 DT_VOL_LOW_RATIO = 0.5         # thin volume
 DT_DEFAULT_STOP_PCT = 0.02     # risk calculator's starting stop, below entry
 
+# Candlestick card filters (analysis/patterns.py CandleFilters). All off = the original rules.
+# Same switches and defaults as tradingview/pine/indicators/candlestick_patterns.pine, so the
+# Day Trading card and the TradingView indicator agree when set the same way.
+CANDLE_STRICT_ENGULFING = False   # engulfing must exceed the prior body (no ties)
+CANDLE_REQUIRE_PRIOR_MOVE = False # bullish engulfing only after a decline (bearish after a rise)
+CANDLE_PRIOR_MOVE_BARS = 5        # decline/rise measured from this many bars back to the prior bar
+CANDLE_MIN_BODY_ATR = 0.0         # engulfing body must be at least this x ATR(14); 0 = off
+CANDLE_AT_SWING_LEVEL = False     # engulfing only near/beyond the last confirmed swing low/high
+CANDLE_LEVEL_ATR = 0.5            # "near" = within this x ATR of the swing level
+
 # News sentiment
 NEWS_MAX_ARTICLES = 8
 

@@ -54,6 +54,10 @@ sqlite3 storage/journal.db "select * from activity_log"
 - Chart-grid panes show the still-forming bar, like any charting platform. That
   is display only; never feed `ui/chart_figures` output to a model.
 - `config/settings.py` centralizes thresholds. Don't hardcode a cutoff in a page.
+- **`tradingview/` holds the Pine ports** of Aether's logic (`pine/indicators`, `pine/strategies/{aether-ports,registry,parked}`,
+  `pine/archive`) and helper scripts (`python/`); `tradingview/README.md` lists each script and whether it's saved in
+  TradingView. When you change logic a port mirrors (e.g. `analysis/patterns.py` ↔ `candlestick_patterns.pine`), update
+  both in the same commit. Pine scripts aren't run by pytest; compile-check them with the TradingView MCP.
 - **`mcp_server/` is a read-only MCP server for Claude** (`server.py` registers,
   `tools.py` holds plain testable functions, `tests/test_mcp_tools.py`). It must
   never train, call `predict()`, resolve a log, or write to `storage/`: read

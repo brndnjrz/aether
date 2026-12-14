@@ -1,0 +1,250 @@
+//@version=6
+// Aether trendlines + swing points (port of aether/analysis/trendlines.py, commit 2dbb85c).
+//
+// Source functions:
+//   _check_trend_line / _optimize_slope / fit_trendlines / detect_recent_trendlines
+//   detect_swing_points
+//
+// Trendlines (EXACT algorithm):
+//   - Fit window = the `lookback` (TRENDLINE_LOOKBACK = 30) bars BEFORE the current bar;
+//     the current bar is never part of the fit.
+//   - Fit in log-price space: log(High) for resistance, log(Low) for support, log(Close)
+//     for the least-squares seed line (np.polyfit degree 1).
+//   - Pivots: resistance pivot = argmax(logHigh - LS line), support pivot = argmin(logLow - LS line),
+//     first occurrence on ties (numpy argmax/argmin).
+//   - Slope search: the same coordinate descent as _optimize_slope. Start at the LS slope,
+//     numerical derivative with step slope_unit*0.0001 (slope_unit = (max-min)/len), step
+//     starts at 1.0 * slope_unit and halves on every failed/invalid try, stops at step <= 0.0001.
+//     Objective = sum of squared (line - price); a slope is invalid (-1) if the support line rises
+//     more than 1e-5 above any log low (or resistance falls more than 1e-5 below any log high).
+//   - Projection: line evaluated at x = lookback (one bar past the window = the current bar),
+//     drawn back in price space as exp(slope*x + intercept) over lookback+1 points. Because it
+//     is exp() of a straight line, it is drawn as a polyline and is only straight on a log scale.
+//   - Breakout: close > projected resistance -> "up"; else close < projected support -> "down".
+//   Recomputed per bar only on the last `histBars` bars (plus the live bar) to stay inside
+//   Pine's execution limits; each of those bars gets the fit Aether would have shown at that bar.
+//   The drawn lines are the fit at the latest bar only (what Aether's charts draw).
+//
+// Swing points (EXACT algorithm): ATR-thresholded zigzag, NOT an N-right-bars pivot.
+//   A pending high is confirmed once a later bar's Low < pending high - ATR (pending low: High >
+//   pending low + ATR). ATR = rolling mean of true range over atr_lookback (14) bars
+//   = ta.sma(ta.tr(true), 14), same as aether/analysis/indicators.py. The zigzag starts at the
+//   atr_lookback-th bar of the data window, starting in "up" mode. A swing is known on its
+//   confirmation bar (marked with a small x); the marker sits on the pivot bar.
+//   Path dependence: Aether's swings depend on where its DataFrame starts. Set "Swing detector
+//   start" to the first bar of Aether's window for an exact match; otherwise early swings can
+//   differ until the two zigzags sync up.
+//
+// Approximations: only floating-point summation order (numpy pairwise sum / lstsq vs sequential
+// loops), ~1e-15 relative; can only matter on exact ties.
+//
+// Recommended timeframe: whatever Aether ran it on. Research page = daily (full fetched history);
+// Day Trading chart = the selected intraday interval (falls back to the last 60 daily bars);
+// MTF strategy = 30m for the support line, 5m for swings; Strategy Lab = one session of bars.
+indicator("Aether Trendlines + Swings", shorttitle="Aether TL", overlay=true, max_labels_count=500, max_polylines_count=100, max_bars_back=600)
+
+lookback    = input.int(30, "lookback (TRENDLINE_LOOKBACK)", minval=2, maxval=500)
+atrLookback = input.int(14, "atr_lookback (SWING_ATR_LOOKBACK)", minval=1, maxval=500)
+histBars    = input.int(200, "Refit on last N bars (history markers)", minval=0, maxval=3000)
+extendBars  = input.int(0, "Extra projection bars, display only (Aether = 0)", minval=0, maxval=500)
+swingStart  = input.time(0, "Swing detector start (Aether df first bar; default = chart start)")
+showLines   = input.bool(true, "Show trendlines (latest fit)")
+showProj    = input.bool(true, "Show per-bar projected levels (history)")
+showBreaks  = input.bool(true, "Show breakout markers")
+showSwings  = input.bool(true, "Show swing points")
+showConfirm = input.bool(false, "Show swing confirmation bars")
+
+// ── Trendline fitting (mirrors _check_trend_line / _optimize_slope / fit_trendlines) ──
+
+checkTrendLine(bool support, int pivot, float slope, array<float> y) =>
+    float intercept = -slope * pivot + y.get(pivot)
+    float err = 0.0
+    bool bad = false
+    int n = y.size()
+    for k = 0 to n - 1
+        float d = slope * k + intercept - y.get(k)
+        if support and d > 1e-5
+            bad := true
+            break
+        if not support and d < -1e-5
+            bad := true
+            break
+        err += d * d
+    bad ? -1.0 : err
+
+optimizeSlope(bool support, int pivot, float initSlope, array<float> y) =>
+    int n = y.size()
+    float slopeUnit = (y.max() - y.min()) / n
+    float minStep = 0.0001
+    float currStep = 1.0
+    float bestSlope = initSlope
+    float bestErr = checkTrendLine(support, pivot, initSlope, y)
+    // Aether bails out flat through the pivot if the LS slope itself is invalid
+    float outSlope = 0.0
+    float outInt = y.get(pivot)
+    if bestErr >= 0.0
+        bool getDerivative = true
+        float derivative = 0.0
+        int guard = 0
+        while currStep > minStep and guard < 100000
+            guard += 1
+            bool stop = false
+            if getDerivative
+                float testErr = checkTrendLine(support, pivot, bestSlope + slopeUnit * minStep, y)
+                derivative := testErr - bestErr
+                if testErr < 0.0
+                    testErr := checkTrendLine(support, pivot, bestSlope - slopeUnit * minStep, y)
+                    derivative := bestErr - testErr
+                if testErr < 0.0
+                    stop := true
+                else
+                    getDerivative := false
+            if stop
+                break
+            float testSlope = derivative > 0.0 ? bestSlope - slopeUnit * currStep : bestSlope + slopeUnit * currStep
+            float tErr = checkTrendLine(support, pivot, testSlope, y)
+            if tErr < 0.0 or tErr >= bestErr
+                currStep *= 0.5
+            else
+                bestErr := tErr
+                bestSlope := testSlope
+                getDerivative := true
+        outSlope := bestSlope
+        outInt := -bestSlope * pivot + y.get(pivot)
+    [outSlope, outInt]
+
+fitTrendlines(array<float> yh, array<float> yl, array<float> yc) =>
+    int n = yc.size()
+    // np.polyfit(x, close, 1)
+    float xm = (n - 1) / 2.0
+    float ym = yc.avg()
+    float sxy = 0.0
+    float sxx = 0.0
+    for k = 0 to n - 1
+        sxy += (k - xm) * (yc.get(k) - ym)
+        sxx += (k - xm) * (k - xm)
+    float lsSlope = sxy / sxx
+    float lsInt = ym - lsSlope * xm
+    int upperPivot = 0
+    int lowerPivot = 0
+    float upMax = na
+    float loMin = na
+    for k = 0 to n - 1
+        float lp = lsSlope * k + lsInt
+        float du = yh.get(k) - lp
+        float dl = yl.get(k) - lp
+        if na(upMax) or du > upMax
+            upMax := du
+            upperPivot := k
+        if na(loMin) or dl < loMin
+            loMin := dl
+            lowerPivot := k
+    [sS, sI] = optimizeSlope(true, lowerPivot, lsSlope, yl)
+    [rS, rI] = optimizeSlope(false, upperPivot, lsSlope, yh)
+    [sS, sI, rS, rI]
+
+// ── detect_recent_trendlines, evaluated at the current bar ──
+
+bool canFit = bar_index >= lookback   // len(df) >= lookback + 1
+bool doFit = canFit and (barstate.islast or bar_index >= last_bar_index - histBars)
+
+float supSlope = na
+float supInt = na
+float resSlope = na
+float resInt = na
+float projSup = na
+float projRes = na
+
+if doFit
+    array<float> yh = array.new<float>(lookback, 0.0)
+    array<float> yl = array.new<float>(lookback, 0.0)
+    array<float> yc = array.new<float>(lookback, 0.0)
+    // window = df.iloc[-(lookback+1):-1]; x = 0 is the oldest bar, x = lookback-1 is the prior bar
+    for k = 0 to lookback - 1
+        int off = lookback - k
+        yh.set(k, math.log(high[off]))
+        yl.set(k, math.log(low[off]))
+        yc.set(k, math.log(close[off]))
+    [a, b, c, d] = fitTrendlines(yh, yl, yc)
+    supSlope := a
+    supInt := b
+    resSlope := c
+    resInt := d
+    projSup := math.exp(supSlope * lookback + supInt)
+    projRes := math.exp(resSlope * lookback + resInt)
+
+bool breakUp = doFit and close > projRes
+bool breakDown = doFit and not breakUp and close < projSup
+
+// Latest fit drawn the way Aether draws it: lookback fitted points + 1 projected point
+var polyline supPl = na
+var polyline resPl = na
+if barstate.islast and doFit and showLines
+    supPl.delete()
+    resPl.delete()
+    array<chart.point> sp = array.new<chart.point>()
+    array<chart.point> rp = array.new<chart.point>()
+    for k = 0 to lookback + extendBars
+        int bi = bar_index - lookback + k
+        sp.push(chart.point.from_index(bi, math.exp(supSlope * k + supInt)))
+        rp.push(chart.point.from_index(bi, math.exp(resSlope * k + resInt)))
+    supPl := polyline.new(sp, false, false, xloc.bar_index, line_color=#00e676, line_style=line.style_dashed, line_width=2)
+    resPl := polyline.new(rp, false, false, xloc.bar_index, line_color=#ff1744, line_style=line.style_dashed, line_width=2)
+
+plot(projSup, "Projected support", color=showProj ? color.new(#00e676, 40) : na, style=plot.style_circles, linewidth=1)
+plot(projRes, "Projected resistance", color=showProj ? color.new(#ff1744, 40) : na, style=plot.style_circles, linewidth=1)
+plotshape(showBreaks and breakUp, "Breakout up", shape.triangleup, location.belowbar, color=#26a69a, size=size.small)
+plotshape(showBreaks and breakDown, "Breakout down", shape.triangledown, location.abovebar, color=#ef5350, size=size.small)
+
+alertcondition(breakUp, "Close above Aether resistance", "Aether TL: {{ticker}} closed {{close}} above the projected resistance trendline")
+alertcondition(breakDown, "Close below Aether support", "Aether TL: {{ticker}} closed {{close}} below the projected support trendline")
+
+// ── detect_swing_points (ATR-thresholded zigzag) ──
+
+atrA = ta.sma(ta.tr(true), atrLookback)
+
+var int dfIdx = -1
+var bool upMove = true
+var float pendMax = na
+var float pendMin = na
+var int pendMaxI = 0
+var int pendMinI = 0
+
+bool swingHighConf = false
+bool swingLowConf = false
+bool inDf = time >= swingStart
+if inDf
+    dfIdx += 1
+
+if inDf and dfIdx >= atrLookback
+    float atr = atrA
+    if na(pendMax)
+        pendMax := high
+        pendMin := low
+        pendMaxI := bar_index
+        pendMinI := bar_index
+    if upMove
+        if high > pendMax
+            pendMax := high
+            pendMaxI := bar_index
+        else if low < pendMax - atr
+            swingHighConf := true
+            if showSwings
+                label.new(pendMaxI, pendMax, "", xloc=xloc.bar_index, yloc=yloc.price, style=label.style_label_down, color=#ef5350, size=size.tiny, tooltip="Swing high " + str.tostring(pendMax, format.mintick) + "\nconfirmed " + str.format_time(time, "yyyy-MM-dd HH:mm", syminfo.timezone))
+            upMove := false
+            pendMin := low
+            pendMinI := bar_index
+    else
+        if low < pendMin
+            pendMin := low
+            pendMinI := bar_index
+        else if high > pendMin + atr
+            swingLowConf := true
+            if showSwings
+                label.new(pendMinI, pendMin, "", xloc=xloc.bar_index, yloc=yloc.price, style=label.style_label_up, color=#26a69a, size=size.tiny, tooltip="Swing low " + str.tostring(pendMin, format.mintick) + "\nconfirmed " + str.format_time(time, "yyyy-MM-dd HH:mm", syminfo.timezone))
+            upMove := true
+            pendMax := high
+            pendMaxI := bar_index
+
+plotshape(showConfirm and swingHighConf, "Swing high confirmed", shape.xcross, location.abovebar, color=#ef5350, size=size.tiny)
+plotshape(showConfirm and swingLowConf, "Swing low confirmed", shape.xcross, location.belowbar, color=#26a69a, size=size.tiny)
