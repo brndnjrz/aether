@@ -1,0 +1,65 @@
+//@version=6
+// SPY-ORB-01: 5-minute opening range breakout, first-candle direction.
+// Pine port of aether/analysis/strategies/orb_5m.py, locked spec docs/strategies/SPY-ORB-01.md (v1, 2026-12-10).
+//
+// Rules (spec section 4):
+//   - Opening candle = the 09:30-09:35 bar. Close > open: long. Close < open: short. Close = open: no trade.
+//   - Entry at the opening candle's close. Stop at its low (long) / high (short), fixed.
+//   - Target 10R. Otherwise exit on the session's last regular bar (13:00 close on early-close days).
+//   - One trade per session. Skip if entry-to-stop is under $0.01.
+//
+// Fill model: Aether checks stops and targets on bar CLOSES. With process_orders_on_close, this script
+// fills every order at the close of the bar that triggered it, which equals the harness's conservative
+// fill="close" results (r_close). Compare Strategy Tester numbers with that column, not fill="level".
+//
+// Results in R: every trade is sized to risk exactly "1R in dollars" between entry and stop, so
+//   total R = Net Profit / 1R. Commission 0.01% per side = the harness's 2 bps round trip.
+//
+// Chart: SPY, 5-minute, regular hours (extended hours OFF). Results here are Exploratory: TradingView's
+// intraday history is a few months on most plans, far short of the spec's validation period.
+strategy("SPY-ORB-01 (Aether)", shorttitle = "ORB-01", overlay = true, process_orders_on_close = true,
+     calc_on_every_tick = false, pyramiding = 0, initial_capital = 100000, default_qty_type = strategy.fixed,
+     commission_type = strategy.commission.percent, commission_value = 0.01)
+
+riskDollars = input.float(1000.0, "1R in dollars (Net Profit / this = total R)", minval = 1)
+targetR     = input.float(10.0, "Target (R)", minval = 0.5, step = 0.5)
+minRisk     = input.float(0.01, "Minimum entry-to-stop ($)", minval = 0.0, step = 0.01)
+
+tz = "America/New_York"
+if barstate.isfirst
+    if not timeframe.isintraday or timeframe.multiplier != 5
+        runtime.error("SPY-ORB-01 is defined on 5-minute bars. Switch the chart to 5m.")
+    if syminfo.session == session.extended
+        runtime.error("Turn extended hours off (regular session only).")
+
+var int   dir      = 0
+var float stopPx   = na
+var float targetPx = na
+
+bool isOpeningCandle = session.isfirstbar_regular and hour(time, tz) == 9 and minute(time, tz) == 30
+
+if barstate.isconfirmed
+    // Exits first (from the bar after entry): target, then stop, then session end. Same order as the harness.
+    if strategy.position_size != 0
+        bool hitTarget = dir == 1 ? close >= targetPx : close <= targetPx
+        bool hitStop   = dir == 1 ? close <= stopPx : close >= stopPx
+        if hitTarget
+            strategy.close_all(comment = "target")
+        else if hitStop
+            strategy.close_all(comment = "stop")
+        else if session.islastbar_regular
+            strategy.close_all(comment = "session end")
+    // Entry on the opening candle's close.
+    if strategy.position_size == 0 and isOpeningCandle and close != open
+        int d = close > open ? 1 : -1
+        float stp = d == 1 ? low : high
+        float risk = math.abs(close - stp)
+        if risk >= minRisk
+            dir := d
+            stopPx := stp
+            targetPx := close + d * targetR * risk
+            strategy.entry("ORB-01", d == 1 ? strategy.long : strategy.short, qty = riskDollars / risk)
+
+bool inTrade = strategy.position_size != 0
+plot(inTrade ? stopPx : na, "Stop", color = color.new(#ef5350, 0), style = plot.style_linebr, linewidth = 2)
+plot(inTrade ? targetPx : na, "Target (10R)", color = color.new(#26a69a, 0), style = plot.style_linebr, linewidth = 2)

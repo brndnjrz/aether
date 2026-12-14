@@ -1,0 +1,540 @@
+//@version=6
+// Aether Flag/Pennant, ported from aether/ (branch hedge-fund-ui, commit 2dbb85c):
+//   analysis/trendlines.py            detect_swing_points (ATR zigzag), fit_trendlines (+_optimize_slope)
+//   analysis/flag_pennant_detection.py find_flags_and_pennants, detect_flag_pennant_patterns
+//   analysis/flag_pennant_scoring.py   score_pattern (all 7 components), passes_trend_filter
+//   analysis/flag_pennant_backtest.py  evaluate_pattern_trade
+//   analysis/indicators.py             ATR, ATR_pct, EMA_50, SMA_200, RSI, ADX, vol_sma_20
+//
+// EXACT (same arithmetic as Aether):
+//   - Swing points: Aether's ATR zigzag, not ta.pivothigh/low. A pending high becomes a swing
+//     when a later bar's low drops more than 1 ATR below it (lows: high rises 1 ATR above it).
+//     It starts at bar atr_lookback (14) and uses SMA(14) of true range. A swing is only known
+//     on its confirmation bar.
+//   - Pole = two consecutive swings, |tip-base|/tip >= min_pole_pct. Flag window = tip .. tip+W,
+//     with W = max(3, round(pole_width*0.5)). Python round() rounds halves to even, and so does this port.
+//     Flag height check, then trendline fit in log space: OLS slope on log closes, pivot at the
+//     max/min residual, then Aether's coordinate-descent slope optimizer, ported line by line.
+//     Pennant = slopes of opposite sign.
+//   - Breakout = first close beyond the projected line in the pole direction, searched over bars
+//     W+1 .. W+max(3,W) after the tip.
+//   - Score: all 7 components with Aether's weights, rounded to 1 decimal like Aether.
+//     Indicators are Aether's formulas, not Pine defaults: ATR = SMA(TR,14); RSI uses SMA gains/losses
+//     and is na when losses = 0; EMA_50 = ewm(adjust=False) seeded at the first bar; ADX copies
+//     Aether's formula (SMA smoothing). Its -DM uses the standard low[1] - low since Aether's
+//     2026-12-07 ADX fix; before that both used low - low[1].
+//   - Trend filter: EMA_50 vs SMA_200 and ADX >= adx_min at the breakout bar. It is skipped
+//     (passes) while SMA_200 is still na.
+//   - Trade: entry at the breakout close. Stop = flag low/high, pushed out to at least
+//     stop_atr_mult*ATR from entry (1% if ATR is na). Target = entry +/- pole height.
+//     Stop/target are checked on closes from the next bar; time exit at breakout + max_holding_bars.
+//
+// WHEN AETHER KNOWS THE PATTERN:
+//   A pattern needs its pole tip to be a confirmed swing. The tip is often confirmed AFTER the
+//   breakout bar (price never pulled back 1 ATR before breaking out). On a finished dataset,
+//   Aether still records entry at the breakout close. That is look-ahead: live, the pattern only
+//   appears on the tip's confirmation bar. This script enters on the bar the pattern becomes
+//   knowable, max(breakout bar, tip confirmation bar):
+//     - comment "breakout": same bar and price as Aether.
+//     - comment "late": tip confirmed after the breakout. The script joins Aether's trade at the
+//       current close, keeping Aether's stop/target/time clock, and only if the trade is still open
+//       by Aether's own close-to-close rules and the delay is <= max_signal_age_bars.
+//     Set max_signal_age_bars = 0 to take only the entries that match Aether exactly.
+//
+// APPROXIMATED / DIFFERENT:
+//   - One position at a time (pyramiding 0). Aether scores every pattern as its own trade, so
+//     overlapping patterns become separate trades there. Here a signal is skipped while in a trade.
+//   - Exit fills at the bar close (Aether books the exact stop/target price). Compare outcome and
+//     exit reason, not fill prices.
+//   - Aether's zigzag and EMA_50 start at its dataframe's first bar; here they start at the chart's
+//     first bar. After the first couple of swings the zigzag usually locks onto the same path.
+//   - In the live app, the Day Trading page runs this on one fetch of intraday data (15m over
+//     period=1d by default, so ~26 bars, with the forming bar included). Detection restarts every
+//     day, SMA_200 and ADX are na, and the trend filter is always skipped. This port runs on
+//     continuous history, which is what evaluate_pattern_trade's backtest implies.
+//
+// RECOMMENDED: daily bars on a liquid stock or ETF (QQQ, NVDA, AAPL, SPY), 5+ years of history.
+// A 5% pole almost never forms on 15m SPY, so intraday mostly produces no trades. For intraday,
+// use high-beta names on 1h.
+strategy("Aether Flag/Pennant", overlay=true, process_orders_on_close=true, max_bars_back=2000, max_lines_count=500, max_labels_count=500, initial_capital=100000, default_qty_type=strategy.percent_of_equity, default_qty_value=100, commission_value=0, slippage=0, pyramiding=0)
+
+// ── Inputs (Aether parameter names / defaults) ──────────────────────────
+minPolePct         = input.float(0.05, "min_pole_pct", step=0.005)
+maxFlagWidthRatio  = input.float(0.5, "max_flag_width_ratio", step=0.05)
+maxFlagHeightRatio = input.float(0.6, "max_flag_height_ratio", step=0.05)
+minFlagBars        = input.int(3, "MIN_FLAG_BARS", minval=1)
+atrLookback        = input.int(14, "atr_lookback (swing zigzag)", minval=2)
+minConfidence      = input.float(65.0, "min_confidence (UI slider default 65; function default 60)")
+useTrendFilter     = input.bool(true, "passes_trend_filter")
+adxMin             = input.float(20.0, "adx_min")
+stopAtrMult        = input.float(1.5, "stop_atr_mult")
+maxHolding         = input.int(20, "max_holding_bars", minval=1)
+maxSignalAge       = input.int(0, "max_signal_age_bars (late entries; 0 = breakout bar only)", minval=0)  // 0 since Aether commit 1d7e183 removed the look-ahead
+closeExits         = input.bool(true, "Exits on bar closes (Aether match); off = intrabar stop/limit")
+allowLong          = input.bool(true, "Allow bull patterns")
+allowShort         = input.bool(true, "Allow bear patterns")
+drawRejected       = input.bool(false, "Draw breakouts rejected by score/trend filter (gray)")
+showSwings         = input.bool(false, "Mark zigzag swing points")
+
+MAX_BACK = 1900   // stay inside max_bars_back
+
+// ── Indicators (analysis/indicators.py formulas) ────────────────────────
+trA      = ta.tr(true)
+atrA     = ta.sma(trA, 14)
+atrPct   = atrA / close * 100
+swingAtr = ta.sma(trA, atrLookback)
+sma200   = ta.sma(close, 200)
+volSma20 = ta.sma(volume, 20)
+
+var float ema50 = na
+ema50 := na(ema50) ? close : ema50 + (2.0 / 51.0) * (close - ema50)
+
+dlt    = ta.change(close)
+gainS  = ta.sma(na(dlt) ? na : math.max(dlt, 0.0), 14)
+lossS  = ta.sma(na(dlt) ? na : math.max(-dlt, 0.0), 14)
+rsiA   = na(gainS) or na(lossS) or lossS == 0 ? na : 100 - 100 / (1 + gainS / lossS)
+
+hd      = high - high[1]
+ld      = low[1] - low   // Wilder down-move; matches Aether since the 2026-12-07 ADX fix (was low - low[1])
+plusDm  = not na(hd) and not na(ld) and hd > ld and hd > 0 ? hd : 0.0
+minusDm = not na(hd) and not na(ld) and ld > hd and ld > 0 ? ld : 0.0
+pDmS    = ta.sma(plusDm, 14)
+mDmS    = ta.sma(minusDm, 14)
+plusDi  = na(atrA) or atrA == 0 ? na : 100 * pDmS / atrA
+minusDi = na(atrA) or atrA == 0 ? na : 100 * mDmS / atrA
+dxA     = na(plusDi) or na(minusDi) or plusDi + minusDi == 0 ? na : 100 * math.abs(plusDi - minusDi) / (plusDi + minusDi)
+float adxA = na
+if bar_index >= 13
+    float s = 0.0
+    bool ok = true
+    for k = 0 to 13
+        if na(dxA[k])
+            ok := false
+        else
+            s += dxA[k]
+    adxA := ok ? s / 14.0 : na
+
+// ── Helpers ─────────────────────────────────────────────────────────────
+clip01(float x) =>
+    na(x) ? 0.5 : math.max(0.0, math.min(1.0, x))
+
+// Python round(): half to even
+bankersRound(float x) =>
+    float f = math.floor(x)
+    float d = x - f
+    int r = int(f)
+    if d > 0.5
+        r += 1
+    else if d == 0.5
+        r := r % 2 == 0 ? r : r + 1
+    r
+
+rsiZone(float r) =>
+    float out = 0.5
+    if not na(r)
+        if r >= 40 and r <= 60
+            out := 1.0
+        else if r < 40
+            out := r > 30 ? clip01((r - 30) / 10) : 0.0
+        else
+            out := r < 70 ? clip01((70 - r) / 10) : 0.0
+    out
+
+// trendlines._check_trend_line
+checkLine(bool support, int pivot, float slope, array<float> y) =>
+    float icpt = -slope * pivot + y.get(pivot)
+    float err = 0.0
+    bool bad = false
+    for x = 0 to y.size() - 1
+        float d = slope * x + icpt - y.get(x)
+        if support and d > 1e-5
+            bad := true
+        if not support and d < -1e-5
+            bad := true
+        err += d * d
+    bad ? -1.0 : err
+
+// trendlines._optimize_slope
+optimizeSlope(bool support, int pivot, float initSlope, array<float> y) =>
+    float slopeUnit = (y.max() - y.min()) / y.size()
+    float minStep = 0.0001
+    float currStep = 1.0
+    float bestSlope = initSlope
+    float bestErr = checkLine(support, pivot, initSlope, y)
+    float outSlope = 0.0
+    float outIcpt = y.get(pivot)
+    if bestErr >= 0.0
+        bool getDeriv = true
+        float deriv = 0.0
+        int guard = 0
+        while currStep > minStep and guard < 20000
+            guard += 1
+            if getDeriv
+                float testErr = checkLine(support, pivot, bestSlope + slopeUnit * minStep, y)
+                deriv := testErr - bestErr
+                if testErr < 0.0
+                    testErr := checkLine(support, pivot, bestSlope - slopeUnit * minStep, y)
+                    deriv := bestErr - testErr
+                if testErr < 0.0
+                    break
+                getDeriv := false
+            float testSlope = deriv > 0.0 ? bestSlope - slopeUnit * currStep : bestSlope + slopeUnit * currStep
+            float tErr = checkLine(support, pivot, testSlope, y)
+            if tErr < 0.0 or tErr >= bestErr
+                currStep *= 0.5
+            else
+                bestErr := tErr
+                bestSlope := testSlope
+                getDeriv := true
+        outSlope := bestSlope
+        outIcpt := -bestSlope * pivot + y.get(pivot)
+    [outSlope, outIcpt]
+
+// ── Candidate pole state ────────────────────────────────────────────────
+type Cand
+    bool  bull = false
+    int   baseIdx
+    float basePx
+    int   tipIdx
+    float tipPx
+    int   confIdx
+    float poleH
+    float poleHPct
+    int   W
+    int   winEnd
+    int   lookEnd
+    bool  fitted = false
+    int   nextIdx = 0
+    float flagH = 0.0
+    float flagHi = 0.0
+    float flagLo = 0.0
+    float uS = 0.0
+    float uI = 0.0
+    float lS = 0.0
+    float lI = 0.0
+
+var array<Cand> cands = array.new<Cand>()
+
+// ── Swing detection: trendlines.detect_swing_points, bar by bar ─────────
+var bool  upMove   = true
+var float pendMax  = na
+var float pendMin  = na
+var int   pendMaxI = 0
+var int   pendMinI = 0
+var int   prevSwType = 0   // 1 = high, -1 = low, 0 = none yet
+var int   prevSwIdx  = 0
+var float prevSwPx   = na
+
+int   newSwType = 0
+int   newSwIdx  = 0
+float newSwPx   = na
+
+if bar_index >= atrLookback and not na(swingAtr)
+    if na(pendMax)
+        pendMax := high
+        pendMin := low
+        pendMaxI := bar_index
+        pendMinI := bar_index
+    if upMove
+        if high > pendMax
+            pendMax := high
+            pendMaxI := bar_index
+        else if low < pendMax - swingAtr
+            newSwType := 1
+            newSwIdx := pendMaxI
+            newSwPx := pendMax
+            upMove := false
+            pendMin := low
+            pendMinI := bar_index
+    else
+        if low < pendMin
+            pendMin := low
+            pendMinI := bar_index
+        else if high > pendMin + swingAtr
+            newSwType := -1
+            newSwIdx := pendMinI
+            newSwPx := pendMin
+            upMove := true
+            pendMax := high
+            pendMaxI := bar_index
+
+if newSwType != 0
+    if showSwings
+        label.new(newSwIdx, newSwPx, "", xloc=xloc.bar_index, style=newSwType == 1 ? label.style_triangledown : label.style_triangleup, color=newSwType == 1 ? color.new(color.red, 30) : color.new(color.teal, 30), size=size.tiny)
+    // _detect_poles: consecutive swings (alternating by construction)
+    if prevSwType != 0 and prevSwType != newSwType
+        float poleH = math.abs(newSwPx - prevSwPx)
+        float poleHPct = newSwPx != 0 ? poleH / newSwPx : 0.0
+        if poleHPct >= minPolePct
+            int poleW = newSwIdx - prevSwIdx
+            int w = math.max(minFlagBars, bankersRound(poleW * maxFlagWidthRatio))
+            int we = newSwIdx + w
+            cands.push(Cand.new(newSwType == 1, prevSwIdx, prevSwPx, newSwIdx, newSwPx, bar_index, poleH, poleHPct, w, we, we + math.max(minFlagBars, w)))
+    prevSwType := newSwType
+    prevSwIdx := newSwIdx
+    prevSwPx := newSwPx
+
+// ── Consolidation, fit, breakout, score, trade levels ───────────────────
+int   sigB = -1
+bool  sigBull = false
+float sigStop = na
+float sigTgt = na
+bool  sigLate = false
+float sigScore = na
+
+if cands.size() > 0
+    for i = cands.size() - 1 to 0
+        Cand c = cands.get(i)
+        bool remove = false
+        if bar_index - c.baseIdx > MAX_BACK
+            remove := true
+        // _measure_consolidation: needs the full window, i.e. bar tip+W must exist
+        if not remove and not c.fitted and bar_index >= c.winEnd
+            int n = c.W + 1
+            float hiMax = na
+            float loMin = na
+            array<float> lh = array.new<float>()
+            array<float> ll = array.new<float>()
+            array<float> lc = array.new<float>()
+            for k = 0 to n - 1
+                int off = bar_index - (c.tipIdx + k)
+                hiMax := na(hiMax) ? high[off] : math.max(hiMax, high[off])
+                loMin := na(loMin) ? low[off] : math.min(loMin, low[off])
+                lh.push(math.log(high[off]))
+                ll.push(math.log(low[off]))
+                lc.push(math.log(close[off]))
+            float fh = hiMax - loMin
+            float fhPct = c.tipPx != 0 ? fh / c.tipPx : 0.0
+            if fhPct > maxFlagHeightRatio * c.poleHPct
+                remove := true
+            else
+                // fit_trendlines: OLS on log close, pivots, slope optimizer
+                float xm = (n - 1) / 2.0
+                float cm = lc.avg()
+                float sxy = 0.0
+                float sxx = 0.0
+                for k = 0 to n - 1
+                    sxy += (k - xm) * (lc.get(k) - cm)
+                    sxx += (k - xm) * (k - xm)
+                float olsSlope = sxy / sxx
+                float olsIcpt = cm - olsSlope * xm
+                int upPiv = 0
+                int loPiv = 0
+                float upBest = na
+                float loBest = na
+                for k = 0 to n - 1
+                    float lp = olsSlope * k + olsIcpt
+                    float ur = lh.get(k) - lp
+                    float lr = ll.get(k) - lp
+                    if na(upBest) or ur > upBest
+                        upBest := ur
+                        upPiv := k
+                    if na(loBest) or lr < loBest
+                        loBest := lr
+                        loPiv := k
+                [sS, sI] = optimizeSlope(true, loPiv, olsSlope, ll)
+                [rS, rI] = optimizeSlope(false, upPiv, olsSlope, lh)
+                c.uS := rS
+                c.uI := rI
+                c.lS := sS
+                c.lI := sI
+                c.flagH := fh
+                c.flagHi := hiMax
+                c.flagLo := loMin
+                c.fitted := true
+                c.nextIdx := c.winEnd + 1
+        // _find_breakout: first close beyond the projected line, up to lookEnd
+        if not remove and c.fitted
+            int upto = math.min(bar_index, c.lookEnd)
+            int bIdx = -1
+            if c.nextIdx <= upto
+                for idx = c.nextIdx to upto
+                    int x = idx - c.tipIdx
+                    float cl = close[bar_index - idx]
+                    if c.bull and cl > math.exp(c.uS * x + c.uI)
+                        bIdx := idx
+                        break
+                    if not c.bull and cl < math.exp(c.lS * x + c.lI)
+                        bIdx := idx
+                        break
+                c.nextIdx := upto + 1
+            if bIdx < 0
+                if bar_index >= c.lookEnd
+                    remove := true
+            else
+                remove := true
+                int ob = bar_index - bIdx
+                bool pennant = c.uS * c.lS < 0
+                // ── score_pattern ──
+                float aPoleS = 0.0
+                int aPoleN = 0
+                float vPoleS = 0.0
+                int vPoleN = 0
+                float bPoleS = 0.0
+                int bPoleN = 0
+                for k = c.baseIdx to c.tipIdx
+                    int off = bar_index - k
+                    if not na(atrPct[off])
+                        aPoleS += atrPct[off]
+                        aPoleN += 1
+                    if not na(volume[off])
+                        vPoleS += volume[off]
+                        vPoleN += 1
+                    if not na(volSma20[off])
+                        bPoleS += volSma20[off]
+                        bPoleN += 1
+                float atrPctPole = aPoleN > 0 ? aPoleS / aPoleN : na
+                float poleVol = vPoleN > 0 ? vPoleS / vPoleN : na
+                float poleBase = bPoleN > 0 ? bPoleS / bPoleN : na
+
+                float aFlagS = 0.0
+                int aFlagN = 0
+                float vFlagS = 0.0
+                int vFlagN = 0
+                float rFlagS = 0.0
+                int rFlagN = 0
+                float sq = 0.0
+                for k = 0 to c.W
+                    int off = bar_index - (c.tipIdx + k)
+                    if not na(atrPct[off])
+                        aFlagS += atrPct[off]
+                        aFlagN += 1
+                    if not na(volume[off])
+                        vFlagS += volume[off]
+                        vFlagN += 1
+                    if not na(rsiA[off])
+                        rFlagS += rsiA[off]
+                        rFlagN += 1
+                    float ue = math.exp(c.uS * k + c.uI) - high[off]
+                    float le = math.exp(c.lS * k + c.lI) - low[off]
+                    sq += ue * ue + le * le
+                float atrPctFlag = aFlagN > 0 ? aFlagS / aFlagN : na
+                float flagVol = vFlagN > 0 ? vFlagS / vFlagN : na
+                float rsiFlag = rFlagN > 0 ? rFlagS / rFlagN : na
+
+                // pole_strength
+                float cPole = na(atrPctPole) or atrPctPole <= 0 ? 0.5 : clip01(c.poleHPct / (3 * atrPctPole / 100))
+                // trendline_fit
+                float rmse = math.sqrt(sq / (2 * (c.W + 1)))
+                float cFit = c.flagH <= 0 ? 0.5 : clip01(1 - rmse / (0.5 * c.flagH))
+                // flag_symmetry
+                float au = math.abs(c.uS)
+                float al = math.abs(c.lS)
+                float cSym = pennant ? clip01(1 - math.abs(au - al) / (math.max(au, al) + 1e-9)) : clip01(1 - math.abs(c.uS + c.lS) / (au + al + 1e-9))
+                // breakout_momentum
+                float oB = open[ob]
+                float hB = high[ob]
+                float lB = low[ob]
+                float cB = close[ob]
+                float atrB = atrA[ob]
+                float cMom = 0.5
+                if not na(atrB) and atrB > 0
+                    float body = c.bull ? cB - oB : oB - cB
+                    cMom := clip01(body / atrB / 1.5)
+                    float rng = hB - lB
+                    if rng > 0
+                        float clv = c.bull ? (cB - lB) / rng : (hB - cB) / rng
+                        if clv <= 0.6
+                            cMom *= 0.5
+                // volume
+                float boVol = volume[ob]
+                float vps = not na(poleBase) and poleBase > 0 ? clip01(poleVol / poleBase - 0.8) : 0.5
+                float vfs = not na(poleVol) and poleVol > 0 ? clip01(1 - flagVol / poleVol) : 0.5
+                float vbs = not na(flagVol) and flagVol > 0 ? clip01(boVol / flagVol / 2) : 0.5
+                float cVol = 0.25 * vps + 0.25 * vfs + 0.5 * vbs
+                // atr_profile
+                float atrPctBo = atrPct[ob]
+                float cAtr = 0.5
+                if not na(atrPctPole) and not na(atrPctFlag) and atrPctPole > 0 and atrPctFlag > 0
+                    float comp = clip01((atrPctPole - atrPctFlag) / atrPctPole / 0.5)
+                    float expn = na(atrPctBo) ? 0.5 : clip01(atrPctBo / atrPctFlag / 1.5)
+                    cAtr := (comp + expn) / 2
+                // trend_alignment
+                float eB = ema50[ob]
+                float sB = sma200[ob]
+                float adxB = na(adxA[ob]) ? 0.0 : adxA[ob]
+                float trendComp = na(eB) or na(sB) ? 0.5 : ((eB > sB) == c.bull ? 1.0 : 0.0)
+                float cTrend = 0.4 * trendComp + 0.3 * clip01(adxB / 25) + 0.3 * rsiZone(rsiFlag)
+
+                float score = math.round((0.20 * cVol + 0.18 * cMom + 0.15 * cPole + 0.15 * cAtr + 0.12 * cTrend + 0.10 * cFit + 0.10 * cSym) * 100, 1)
+
+                // passes_trend_filter (skipped when EMA_50/SMA_200 unavailable)
+                bool trendPass = true
+                if useTrendFilter and not na(eB) and not na(sB)
+                    trendPass := (c.bull ? eB > sB : eB < sB) and adxB >= adxMin
+                bool accepted = trendPass and score >= minConfidence
+
+                string shape = pennant ? "Pennant" : "Flag"
+                string nm = (c.bull ? "Bull " : "Bear ") + shape
+                if accepted or drawRejected
+                    color col = not accepted ? color.gray : c.bull ? color.teal : color.red
+                    int xb = bIdx - c.tipIdx
+                    line.new(c.baseIdx, c.basePx, c.tipIdx, c.tipPx, xloc=xloc.bar_index, color=col, width=2)
+                    line.new(c.tipIdx, math.exp(c.uI), bIdx, math.exp(c.uS * xb + c.uI), xloc=xloc.bar_index, color=col, style=line.style_dashed)
+                    line.new(c.tipIdx, math.exp(c.lI), bIdx, math.exp(c.lS * xb + c.lI), xloc=xloc.bar_index, color=col, style=line.style_dashed)
+                    string why = accepted ? "" : (not trendPass ? " (trend)" : " (score)")
+                    label.new(bIdx, c.bull ? hB : lB, nm + " " + str.tostring(score, "#.0") + why + (ob > 0 ? "\nknown +" + str.tostring(ob) : ""), xloc=xloc.bar_index, style=c.bull ? label.style_label_down : label.style_label_up, color=color.new(col, 20), textcolor=color.white, size=size.small)
+
+                if accepted
+                    // evaluate_pattern_trade levels, computed at the breakout bar
+                    float entryPx = cB
+                    float atrE = na(atrB) ? 0.0 : atrB
+                    float minStop = atrE > 0 ? stopAtrMult * atrE : entryPx * 0.01
+                    float stopP = c.bull ? math.min(c.flagLo, entryPx - minStop) : math.max(c.flagHi, entryPx + minStop)
+                    float tgtP = c.bull ? entryPx + c.poleH : entryPx - c.poleH
+                    bool take = false
+                    if ob == 0
+                        take := true
+                    else if ob <= maxSignalAge and ob < maxHolding
+                        // join late only if Aether's close-to-close trade is still open
+                        bool done = false
+                        for idx = bIdx + 1 to bar_index
+                            float cx = close[bar_index - idx]
+                            if c.bull ? (cx >= tgtP or cx <= stopP) : (cx <= tgtP or cx >= stopP)
+                                done := true
+                                break
+                        take := not done
+                    if take and bIdx > sigB
+                        sigB := bIdx
+                        sigBull := c.bull
+                        sigStop := stopP
+                        sigTgt := tgtP
+                        sigLate := ob > 0
+                        sigScore := score
+        if remove
+            cands.remove(i)
+
+// ── Exits ───────────────────────────────────────────────────────────────
+var int   tradeDir = 0
+var int   entryBarK = -1
+var int   breakoutBar = -1
+var float stopPx = na
+var float tgtPx = na
+
+if strategy.position_size != 0 and bar_index > entryBarK
+    bool hitT = (close - tgtPx) * tradeDir >= 0
+    bool hitS = (close - stopPx) * tradeDir <= 0
+    if closeExits and hitT
+        strategy.close_all(comment="target")
+    else if closeExits and hitS
+        strategy.close_all(comment="stop")
+    else if bar_index - breakoutBar >= maxHolding
+        strategy.close_all(comment="time_exit")
+
+// ── Entries ─────────────────────────────────────────────────────────────
+if sigB >= 0 and strategy.position_size == 0 and (sigBull ? allowLong : allowShort)
+    tradeDir := sigBull ? 1 : -1
+    entryBarK := bar_index
+    breakoutBar := sigB
+    stopPx := sigStop
+    tgtPx := sigTgt
+    string cmt = (sigLate ? "late " : "breakout ") + str.tostring(sigScore, "#.0")
+    if sigBull
+        strategy.entry("L", strategy.long, comment=cmt)
+    else
+        strategy.entry("S", strategy.short, comment=cmt)
+    if not closeExits
+        strategy.exit("X", sigBull ? "L" : "S", stop=stopPx, limit=tgtPx, comment_profit="target", comment_loss="stop")
+
+plot(strategy.position_size != 0 ? stopPx : na, "Stop", color.red, style=plot.style_linebr)
+plot(strategy.position_size != 0 ? tgtPx : na, "Target", color.green, style=plot.style_linebr)

@@ -1,0 +1,76 @@
+//@version=6
+// Plain 1:1 opening-range breakout, written to match Aether's ORBC exactly
+// (ORBCConfig with filters off, confirmation_closes=2, max_confirmation_closes=2, target_rr=1.0).
+// closeExits=true: stop/target evaluated on closes from the bar after entry (Aether match).
+// closeExits=false: Pine's normal intrabar stop/limit exits.
+// Validated and backtested on AMEX:SPY 5m via mcp-tradingview on 2026-12-06 (not saved to the account).
+strategy("ORBC plain 1:1 (Aether match)", overlay=true, process_orders_on_close=true, initial_capital=100000, default_qty_type=strategy.fixed, default_qty_value=100, commission_value=0, slippage=0, pyramiding=0)
+
+closeExits = input.bool(true, "Exits on bar closes (Aether match)")
+rr = input.float(1.0, "Target R multiple")
+
+tz = "America/New_York"
+mins = (hour(time, tz) - 9) * 60 + (minute(time, tz) - 30)
+inSession = mins >= 0 and mins < 390
+newDay = na(time[1]) or dayofmonth(time, tz) != dayofmonth(time[1], tz)
+
+var float orH = na
+var float orL = na
+var int count = 0
+var int dir = 0
+var bool done = false
+var float stopPx = na
+var float tgtPx = na
+var int tradeDir = 0
+var int entryBar = -1
+
+if newDay
+    orH := na
+    orL := na
+    count := 0
+    dir := 0
+    done := false
+
+// Opening range: bars starting 09:30, 09:35, 09:40
+if inSession and mins < 15
+    orH := na(orH) ? high : math.max(orH, high)
+    orL := na(orL) ? low : math.min(orL, low)
+
+// Scan 09:45 through the bar starting 11:00 (inclusive), one signal per session
+canScan = inSession and mins >= 15 and mins <= 90 and not done and not na(orH) and orH > orL
+if canScan
+    int d = close > orH ? 1 : close < orL ? -1 : 0
+    if d == 0
+        count := 0
+        dir := 0
+    else if d != dir
+        dir := d
+        count := 1
+    else
+        count += 1
+    if count == 2 and strategy.position_size == 0
+        done := true
+        tradeDir := d
+        stopPx := d == 1 ? orL : orH
+        tgtPx := close + d * rr * math.abs(close - stopPx)
+        entryBar := bar_index
+        if d == 1
+            strategy.entry("L", strategy.long, comment="long")
+        else
+            strategy.entry("S", strategy.short, comment="short")
+        if not closeExits
+            strategy.exit("X", d == 1 ? "L" : "S", stop=stopPx, limit=tgtPx, comment_profit="target", comment_loss="stop")
+
+lastBar = session.islastbar_regular or mins == 385
+
+// Exits evaluated from the bar after entry; target checked before stop, then session end
+if strategy.position_size != 0 and bar_index > entryBar
+    if closeExits and (close - tgtPx) * tradeDir >= 0
+        strategy.close_all(comment="target")
+    else if closeExits and (close - stopPx) * tradeDir <= 0
+        strategy.close_all(comment="stop")
+    else if lastBar
+        strategy.close_all(comment="session_end")
+
+plot(orH, "OR high", color.green, style=plot.style_linebr)
+plot(orL, "OR low", color.red, style=plot.style_linebr)

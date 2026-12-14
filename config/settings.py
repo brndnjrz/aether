@@ -57,7 +57,7 @@ DT_VOL_LOW_RATIO = 0.5         # thin volume
 DT_DEFAULT_STOP_PCT = 0.02     # risk calculator's starting stop, below entry
 
 # Candlestick card filters (analysis/patterns.py CandleFilters). All off = the original rules.
-# Same switches and defaults as tv_scripts/pine/indicators/candlestick_patterns.pine, so the
+# Same switches and defaults as tradingview/pine/indicators/candlestick_patterns.pine, so the
 # Day Trading card and the TradingView indicator agree when set the same way.
 CANDLE_STRICT_ENGULFING = False   # engulfing must exceed the prior body (no ties)
 CANDLE_REQUIRE_PRIOR_MOVE = False # bullish engulfing only after a decline (bearish after a rise)

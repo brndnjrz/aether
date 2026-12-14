@@ -1,0 +1,128 @@
+//@version=6
+// SPY-TREND-01: intraday trend breakout, trailing stop.
+// Pine port of aether/analysis/strategies/trend_breakout.py (TREND_01), locked spec
+// docs/strategies/SPY-TREND-01.md (v1, 2026-12-10). SPY-TREND-01 and SPY-TREND-02 share entries; only the exit differs.
+//
+// Entry, all five on the signal bar's close (spec section 4):
+//   1. Trend: close above SMA(50) of 5m closes and the SMA above its value 5 bars earlier (short: mirror).
+//   2. Breakout: close above the highest HIGH of the previous 8 bars (short: below the lowest low).
+//   3. Kaufman efficiency ratio over 10 bars above 0.4.
+//   4. Noise band: sigma(t) = mean over the prior 14 sessions of |close at clock time t / that session's open - 1|;
+//      upper = max(today's open, yesterday's close) x (1 + sigma), lower = min(...) x (1 - sigma). Close beyond it.
+//   5. The signal bar closes between 09:40 and 15:00 ET (inclusive).
+// Exit: initial stop 2.0 x average range (mean high-low of the 14 bars ending at the signal bar, fixed at entry);
+//   trailing stop at the highest close since entry minus 3.5 x average range, tightened only (short: mirror);
+//   time exit at the close of the bar ending 15:55 ET (the session's last bar on early-close days).
+//   One position at a time; re-entry needs all five rules again on a later bar.
+//
+// Fill model: stops are checked on bar CLOSES and, with process_orders_on_close, filled at that close. That equals
+// the harness's conservative fill="close" results (r_close); compare with that column.
+// Results in R: each trade risks exactly "1R in dollars", so total R = Net Profit / 1R. Commission 0.01% per side
+// = the harness's 2 bps round trip.
+// Chart: SPY, 5-minute, regular hours (extended hours OFF). Needs 14 prior sessions of history for the noise band.
+// Results here are Exploratory: TradingView intraday history is a few months on most plans.
+strategy("SPY-TREND-01 (Aether)", shorttitle = "TREND-01", overlay = true, process_orders_on_close = true,
+     calc_on_every_tick = false, pyramiding = 0, initial_capital = 100000, default_qty_type = strategy.fixed,
+     commission_type = strategy.commission.percent, commission_value = 0.01, max_bars_back = 500)
+
+riskDollars = input.float(1000.0, "1R in dollars (Net Profit / this = total R)", minval = 1)
+maLen       = input.int(50, "SMA length (5m bars) [proposed]", minval = 2)
+slopeBars   = input.int(5, "SMA rising = above its value N bars earlier [proposed]", minval = 1)
+brkBars     = input.int(8, "Breakout lookback (bars) [source]", minval = 2)
+erLen       = input.int(10, "Efficiency ratio lookback (bars) [proposed]", minval = 2)
+erMin       = input.float(0.4, "Efficiency ratio minimum [source]", step = 0.05)
+noiseDays   = input.int(14, "Noise band sessions [source]", minval = 1)
+rngLen      = input.int(14, "Average range length (bars) [proposed]", minval = 2)
+stopMult    = input.float(2.0, "Initial stop (x average range) [source]", step = 0.5)
+useTrail    = input.bool(true, "Trailing stop (TREND-01 on, TREND-02 off)")
+trailMult   = input.float(3.5, "Trailing stop (x average range) [source]", step = 0.5)
+
+tz = "America/New_York"
+if barstate.isfirst
+    if not timeframe.isintraday or timeframe.multiplier != 5
+        runtime.error("SPY-TREND-01 is defined on 5-minute bars. Switch the chart to 5m.")
+    if syminfo.session == session.extended
+        runtime.error("Turn extended hours off (regular session only).")
+
+// ---------- Indicators on the continuous series (no look-ahead) ----------
+float ma        = ta.sma(close, maLen)
+bool  maRising  = ma > ma[slopeBars]
+bool  maFalling = ma < ma[slopeBars]
+float priorHigh = ta.highest(high, brkBars)[1]
+float priorLow  = ta.lowest(low, brkBars)[1]
+float path      = math.sum(math.abs(ta.change(close)), erLen)
+float er        = path == 0 ? na : math.abs(close - close[erLen]) / path
+float avgRange  = ta.sma(high - low, rngLen)
+
+// ---------- Noise band: same clock time, strictly prior sessions ----------
+type Moves
+    array<float> vals
+
+var map<string, Moves> moveHist = map.new<string, Moves>()
+var float sessOpen  = na
+var float prevClose = na
+var float lastClose = na
+if session.isfirstbar_regular
+    prevClose := lastClose
+    sessOpen := open
+string clockKey = str.format_time(time, "HH:mm", tz)
+float sigma = na
+Moves mh = moveHist.get(clockKey)
+if not na(mh) and mh.vals.size() >= noiseDays
+    sigma := mh.vals.avg()
+float hiAnchor = na(prevClose) ? sessOpen : math.max(sessOpen, prevClose)
+float loAnchor = na(prevClose) ? sessOpen : math.min(sessOpen, prevClose)
+float noiseUpper = hiAnchor * (1 + sigma)
+float noiseLower = loAnchor * (1 - sigma)
+if barstate.isconfirmed and not na(sessOpen)
+    if na(mh)
+        mh := Moves.new(array.new<float>())
+        moveHist.put(clockKey, mh)
+    mh.vals.push(math.abs(close / sessOpen - 1))
+    if mh.vals.size() > noiseDays
+        mh.vals.shift()
+    lastClose := close
+
+// ---------- Session clock (bars are labeled by start; use their close time) ----------
+int  closeMins = hour(time_close, tz) * 60 + minute(time_close, tz)
+bool inWindow  = closeMins >= 9 * 60 + 40 and closeMins <= 15 * 60
+bool exitBar   = closeMins >= 15 * 60 + 55 or session.islastbar_regular
+
+bool ready     = not na(ma) and not na(priorHigh) and not na(er) and not na(avgRange) and avgRange > 0 and not na(sigma)
+bool longSig   = ready and er > erMin and close > ma and maRising and close > priorHigh and close > noiseUpper
+bool shortSig  = ready and er > erMin and close < ma and maFalling and close < priorLow and close < noiseLower
+
+// ---------- Position management (same order as the harness: stop, then time exit, then trail) ----------
+var int   dir       = 0
+var float stopPx    = na
+var float trailDist = na
+var float best      = na
+bool exitedThisBar = false
+if barstate.isconfirmed
+    if strategy.position_size != 0
+        bool hitStop = dir == 1 ? close <= stopPx : close >= stopPx
+        if hitStop
+            strategy.close_all(comment = "stop")
+            exitedThisBar := true
+        else if exitBar
+            strategy.close_all(comment = "15:55 exit")
+            exitedThisBar := true
+        else if useTrail
+            if (close - best) * dir > 0
+                best := close
+            float trailed = best - dir * trailDist
+            if (trailed - stopPx) * dir > 0
+                stopPx := trailed
+    else if inWindow and not exitBar and (longSig or shortSig)
+        dir := longSig ? 1 : -1
+        float stopDist = stopMult * avgRange
+        stopPx := close - dir * stopDist
+        trailDist := trailMult * avgRange
+        best := close
+        strategy.entry("TREND-01", dir == 1 ? strategy.long : strategy.short, qty = riskDollars / stopDist)
+
+bool inTrade = strategy.position_size != 0 or exitedThisBar
+plot(ma, "SMA", color = color.new(#5c6bc0, 0))
+plot(noiseUpper, "Noise upper", color = color.new(#9e9e9e, 40), style = plot.style_linebr)
+plot(noiseLower, "Noise lower", color = color.new(#9e9e9e, 40), style = plot.style_linebr)
+plot(inTrade ? stopPx : na, "Stop", color = color.new(#ef5350, 0), style = plot.style_linebr, linewidth = 2)

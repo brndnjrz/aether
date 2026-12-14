@@ -1,0 +1,231 @@
+//@version=6
+// Aether candlestick patterns: port of analysis/patterns.py::detect_candlestick_pattern.
+// Deterministic OHLC geometry. With the default settings this matches Aether exactly; the
+// "Experimental filters" group (off by default) tests stricter versions of the rules, and the
+// "What happened next" table measures what each pattern did on this chart.
+//
+// UPDATED 2026-12-13:
+//   - The latest-bar table and the alerts read the last FINISHED bar by default, like Aether since
+//     commit 1bf84b1 (the Day Trading card no longer looks at the still-forming bar).
+//   - Experimental filters (off = Aether): strict engulfing (no ties), a prior move against the
+//     engulfing candle (classic definition), and a minimum engulfing body in ATR. These are the
+//     weaknesses listed in Aether's Known-Issues ("engulfing counts ties and has no trend check").
+//   - Aether has the same filters since branch 20261213-prod/stock-app/upgrade/feature/candlestick-filters
+//     (analysis/patterns.py CandleFilters, Day Trading page "Candlestick filters"); set both the same way
+//     and they agree. Both use ATR = mean true range over 14 bars.
+//   - Location filter (off = Aether): engulfing only counts at a level, i.e. its low near or below the
+//     last CONFIRMED swing low (bearish: high near or above the last confirmed swing high). Swings are
+//     Aether's ATR zigzag (analysis/trendlines.py detect_swing_points, same as the trendlines script),
+//     and only swings confirmed before the pattern bar are used, so there is no hindsight.
+//   - "What happened next" table: per pattern, how often it appeared on this chart, the average move
+//     over the next N bars, the share that went up, and the average size of the move, next to the same
+//     numbers for ALL bars. In-sample, this chart only; small counts are noise.
+//
+// Patterns, in Aether's precedence order (first match wins, one result per bar):
+//   1. Bullish Engulfing (bull)  prev close < prev open, close > open,
+//                                open <= prev close AND close >= prev open   (bodies only, ties count)
+//   2. Bearish Engulfing (bear)  prev close > prev open, close < open,
+//                                open >= prev close AND close <= prev open
+//   3. Doji (neutral)            high - low > 0 AND |close - open| / (high - low) <= 0.1 (DOJI_BODY_RATIO)
+//   4. Inside Bar (neutral)      high <= prev high AND low >= prev low  (ties count)
+//   5. NR4 (neutral)             (high - low) < min of the 3 prior bars' (high - low)  (strict)
+// Aether also returns nothing unless the frame holds >= 4 bars.
+//
+// Context (how Aether feeds the rules):
+//   - Aether evaluates only the latest finished bar of the frame it is given. This script evaluates
+//     every bar as if it were the latest, so each historical marker is what Aether would have said
+//     when that bar was the newest finished one.
+//   - Day Trading page: 5m/15m are fetched over ~1 month, then trimmed to TODAY's session before the
+//     pattern check, so the first 3 bars of each session return nothing and bar 2 never compares
+//     against yesterday. "Day Trading 5m/15m session window" mimics that. 30m/1h keep the last 5
+//     sessions (they span sessions): leave it off.
+//   - yfinance data is regular-hours and dividend-adjusted. Use an RTH chart; small price differences
+//     between feeds can flip tie-sensitive rules (engulfing, inside bar).
+//   - Per-pattern toggles only hide markers by default; precedence is still decided over all five
+//     rules (Aether behavior). "Show every match" ignores precedence. Turning an experimental filter
+//     on changes precedence too: a filtered-out engulfing no longer hides a Doji on the same bar.
+//   - Alerts: create them with "Once Per Bar Close" so they fire on finished bars, like Aether.
+indicator("Aether candlestick patterns", overlay = true)
+
+// ---- Inputs ----
+dojiRatio    = input.float(0.1, "DOJI_BODY_RATIO", minval = 0.0, step = 0.01, group = "Thresholds")
+nrLen        = input.int(4, "NR lookback (bars incl. current)", minval = 2, group = "Thresholds")
+minBars      = input.int(4, "Min bars in frame", minval = 2, group = "Thresholds", tooltip = "Aether returns None when len(df) < 4.")
+sessWindow   = input.bool(false, "Day Trading 5m/15m session window", group = "Context", tooltip = "Count bars from the session open only (Aether trims 5m/15m to today's session), so the first 3 bars of each session show nothing.")
+useConfirmed = input.bool(true, "Table reads the last finished bar (Aether since 2026-12-07)", group = "Context")
+showAll      = input.bool(false, "Show every match (ignore precedence)", group = "Context")
+showBullEng  = input.bool(true, "Bullish Engulfing", group = "Patterns")
+showBearEng  = input.bool(true, "Bearish Engulfing", group = "Patterns")
+showDoji     = input.bool(true, "Doji", group = "Patterns")
+showInside   = input.bool(true, "Inside Bar", group = "Patterns")
+showNR       = input.bool(true, "NR4", group = "Patterns")
+showTable    = input.bool(true, "Show latest-bar result table", group = "Display")
+
+grpX       = "Experimental filters (all off = exact Aether)"
+strictEng  = input.bool(false, "Engulfing: strict, no ties", group = grpX, tooltip = "Open must be beyond the prior close and close beyond the prior open (Aether counts equal prices).")
+engTrend   = input.bool(false, "Engulfing: require a prior move against it", group = grpX, tooltip = "Bullish engulfing only after a decline (prior close below the close N bars earlier); bearish only after a rise. The textbook definition.")
+trendBars  = input.int(5, "Prior-move lookback (bars)", minval = 2, group = grpX)
+engMinBody = input.float(0.0, "Engulfing: minimum body (x ATR 14, 0 = off)", minval = 0.0, step = 0.1, group = grpX, tooltip = "Ignore engulfing candles whose body is smaller than this many ATRs (tiny candles in chop).")
+
+grpL     = "Location filter (off = exact Aether)"
+useLoc   = input.bool(false, "Engulfing only at a swing level", group = grpL, tooltip = "Bullish engulfing must have its low within N x ATR of the last confirmed swing low, or below it. Bearish: high within N x ATR of the last confirmed swing high, or above it.")
+locATR   = input.float(0.5, "Distance to the swing level (x ATR)", minval = 0.0, step = 0.1, group = grpL)
+swAtrLen = input.int(14, "Swing ATR lookback (SWING_ATR_LOOKBACK)", minval = 1, group = grpL)
+showLvls = input.bool(false, "Plot the swing levels used", group = grpL)
+
+grpS        = "What happened next"
+showStats   = input.bool(false, "Show the 'what happened next' table", group = grpS)
+fwdBars     = input.int(6, "Look-ahead (bars)", minval = 1, group = grpS, tooltip = "Move measured from the pattern bar's close to the close this many bars later.")
+sameSession = input.bool(true, "Only count moves that stay inside the same session", group = grpS)
+statsPos    = input.string("bottom_right", "Table position", options = ["bottom_right", "bottom_left", "top_left", "middle_right"], group = grpS)
+
+// ---- Frame length (Aether's len(df) >= 4 guard) ----
+tz = "America/New_York"
+int dayKey = year(time, tz) * 10000 + month(time, tz) * 100 + dayofmonth(time, tz)
+bool newSession = na(time[1]) or dayKey != dayKey[1]
+var int sessBars = 0
+sessBars := newSession ? 1 : sessBars + 1
+int frameLen = sessWindow ? sessBars : bar_index + 1
+bool enoughBars = frameLen >= minBars and frameLen >= nrLen
+
+// ---- Swing levels: Aether's ATR zigzag (detect_swing_points), confirmed swings only ----
+// lastSwHigh / lastSwLow hold the most recent swing CONFIRMED on an earlier bar when the patterns
+// below read them; the zigzag updates at the end of this bar's script run.
+float swAtr = ta.sma(ta.tr(true), swAtrLen)
+var float lastSwHigh = na
+var float lastSwLow  = na
+var bool  upMove  = true
+var float pendMax = na
+var float pendMin = na
+bool bullAtLevel = not na(lastSwLow) and not na(swAtr) and low <= lastSwLow + locATR * swAtr
+bool bearAtLevel = not na(lastSwHigh) and not na(swAtr) and high >= lastSwHigh - locATR * swAtr
+
+// ---- Raw rules (bool only; na inputs on early bars resolve to false) ----
+float rng = high - low
+float atr14 = ta.sma(ta.tr(true), 14)   // Aether's ATR (mean true range), not Pine's Wilder ta.atr
+bool engBodyOk = engMinBody <= 0 or (not na(atr14) and math.abs(close - open) >= engMinBody * atr14)
+bool bullEngulfs = strictEng ? (open < close[1] and close > open[1]) : (open <= close[1] and close >= open[1])
+bool bearEngulfs = strictEng ? (open > close[1] and close < open[1]) : (open >= close[1] and close <= open[1])
+bool bullEngRaw = close[1] < open[1] and close > open and bullEngulfs and engBodyOk and (not engTrend or close[1] < close[trendBars]) and (not useLoc or bullAtLevel)
+bool bearEngRaw = close[1] > open[1] and close < open and bearEngulfs and engBodyOk and (not engTrend or close[1] > close[trendBars]) and (not useLoc or bearAtLevel)
+bool dojiRaw    = rng > 0 and math.abs(close - open) / rng <= dojiRatio
+bool insideRaw  = high <= high[1] and low >= low[1]
+float priorMinRng = ta.lowest(rng, nrLen - 1)[1]
+bool nrRaw      = not na(priorMinRng) and rng < priorMinRng
+
+bool bullEngM = enoughBars and bullEngRaw
+bool bearEngM = enoughBars and bearEngRaw
+bool dojiM    = enoughBars and dojiRaw
+bool insideM  = enoughBars and insideRaw
+bool nrM      = enoughBars and nrRaw
+
+// ---- Aether precedence: first match wins ----
+bool isBullEng = bullEngM
+bool isBearEng = not isBullEng and bearEngM
+bool isDoji    = not bullEngM and not bearEngM and dojiM
+bool isInside  = not bullEngM and not bearEngM and not dojiM and insideM
+bool isNR      = not bullEngM and not bearEngM and not dojiM and not insideM and nrM
+
+bool fBullEng = showBullEng and (showAll ? bullEngM : isBullEng)
+bool fBearEng = showBearEng and (showAll ? bearEngM : isBearEng)
+bool fDoji    = showDoji    and (showAll ? dojiM    : isDoji)
+bool fInside  = showInside  and (showAll ? insideM  : isInside)
+bool fNR      = showNR      and (showAll ? nrM      : isNR)
+
+// ---- Update the zigzag with this bar (after the patterns read the previous state) ----
+if bar_index >= swAtrLen and not na(swAtr)
+    if na(pendMax)
+        pendMax := high
+        pendMin := low
+    if upMove
+        if high > pendMax
+            pendMax := high
+        else if low < pendMax - swAtr
+            lastSwHigh := pendMax
+            upMove := false
+            pendMin := low
+    else
+        if low < pendMin
+            pendMin := low
+        else if high > pendMin + swAtr
+            lastSwLow := pendMin
+            upMove := true
+            pendMax := high
+plot(showLvls ? lastSwLow : na, "Last swing low (confirmed)", color = color.new(color.teal, 30), style = plot.style_stepline)
+plot(showLvls ? lastSwHigh : na, "Last swing high (confirmed)", color = color.new(color.red, 30), style = plot.style_stepline)
+
+// ---- Markers ----
+color bullCol = color.new(color.teal, 0)
+color bearCol = color.new(color.red, 0)
+color neuCol  = color.new(color.gray, 0)
+plotshape(fBullEng, "Bullish Engulfing", shape.triangleup,   location.belowbar, bullCol, text = "Bull Engulf", textcolor = bullCol, size = size.small)
+plotshape(fBearEng, "Bearish Engulfing", shape.triangledown, location.abovebar, bearCol, text = "Bear Engulf", textcolor = bearCol, size = size.small)
+plotshape(fDoji,    "Doji",              shape.diamond,      location.abovebar, neuCol,  text = "Doji",        textcolor = neuCol,  size = size.tiny)
+plotshape(fInside,  "Inside Bar",        shape.square,       location.belowbar, neuCol,  text = "Inside",      textcolor = neuCol,  size = size.tiny)
+plotshape(fNR,      "NR4",               shape.circle,       location.belowbar, color.new(color.orange, 0), text = "NR4", textcolor = color.new(color.orange, 0), size = size.tiny)
+
+// ---- Alerts (precedence-respecting; use "Once Per Bar Close") ----
+alertcondition(isBullEng, "Aether Bullish Engulfing", "Aether: Bullish Engulfing on {{ticker}} {{interval}} close={{close}}")
+alertcondition(isBearEng, "Aether Bearish Engulfing", "Aether: Bearish Engulfing on {{ticker}} {{interval}} close={{close}}")
+alertcondition(isDoji,    "Aether Doji",              "Aether: Doji on {{ticker}} {{interval}} close={{close}}")
+alertcondition(isInside,  "Aether Inside Bar",        "Aether: Inside Bar on {{ticker}} {{interval}} close={{close}}")
+alertcondition(isNR,      "Aether NR4",               "Aether: NR4 on {{ticker}} {{interval}} close={{close}}")
+
+// ---- Latest-bar readout (what Aether's "Candlestick Pattern" card shows) ----
+int off = useConfirmed and barstate.isrealtime and not barstate.isconfirmed ? 1 : 0
+string resultName = isBullEng[off] ? "Bullish Engulfing" : isBearEng[off] ? "Bearish Engulfing" : isDoji[off] ? "Doji" : isInside[off] ? "Inside Bar" : isNR[off] ? "NR4" : "No Clear Pattern"
+color resultCol = isBullEng[off] ? bullCol : isBearEng[off] ? bearCol : neuCol
+var table tbl = table.new(position.top_right, 1, 2, bgcolor = color.new(color.black, 20), border_width = 1)
+if showTable and barstate.islast
+    table.cell(tbl, 0, 0, "Aether pattern (" + (off == 1 ? "last finished bar" : "latest bar") + ")", text_color = color.white, text_size = size.small)
+    table.cell(tbl, 0, 1, resultName, text_color = resultCol, text_size = size.normal)
+
+// ---- What happened next (in-sample, this chart only) ----
+// Row order: 0 Bull Engulf, 1 Bear Engulf, 2 Doji, 3 Inside, 4 NR4, 5 All bars (baseline).
+var array<int>   stN   = array.new<int>(6, 0)
+var array<float> stSum = array.new<float>(6, 0.0)
+var array<int>   stUp  = array.new<int>(6, 0)
+var array<float> stAbs = array.new<float>(6, 0.0)
+
+addStat(int row, float r) =>
+    stN.set(row, stN.get(row) + 1)
+    stSum.set(row, stSum.get(row) + r)
+    stUp.set(row, stUp.get(row) + (r > 0 ? 1 : 0))
+    stAbs.set(row, stAbs.get(row) + math.abs(r))
+
+if showStats and barstate.isconfirmed and bar_index >= fwdBars and (not sameSession or dayKey == dayKey[fwdBars])
+    float r = (close / close[fwdBars] - 1) * 100
+    addStat(5, r)
+    if isBullEng[fwdBars]
+        addStat(0, r)
+    if isBearEng[fwdBars]
+        addStat(1, r)
+    if isDoji[fwdBars]
+        addStat(2, r)
+    if isInside[fwdBars]
+        addStat(3, r)
+    if isNR[fwdBars]
+        addStat(4, r)
+
+fmtPct(float x) =>
+    na(x) ? "-" : (x >= 0 ? "+" : "") + str.tostring(x, "0.000") + "%"
+
+var table stats = table.new(statsPos == "bottom_left" ? position.bottom_left : statsPos == "top_left" ? position.top_left : statsPos == "middle_right" ? position.middle_right : position.bottom_right, 5, 8, bgcolor = color.new(color.black, 15), border_width = 1)
+if showStats and barstate.islast
+    color hdr = color.new(#d1d4dc, 0)
+    table.cell(stats, 0, 0, "Next " + str.tostring(fwdBars) + " bars", text_color = hdr, text_size = size.small)
+    table.cell(stats, 1, 0, "n", text_color = hdr, text_size = size.small)
+    table.cell(stats, 2, 0, "Avg move", text_color = hdr, text_size = size.small)
+    table.cell(stats, 3, 0, "% up", text_color = hdr, text_size = size.small)
+    table.cell(stats, 4, 0, "Avg size", text_color = hdr, text_size = size.small)
+    array<string> names = array.from("Bull Engulf", "Bear Engulf", "Doji", "Inside Bar", "NR4", "All bars")
+    for i = 0 to 5
+        int n = stN.get(i)
+        color c = i == 0 ? bullCol : i == 1 ? bearCol : i == 5 ? color.white : neuCol
+        table.cell(stats, 0, i + 1, names.get(i), text_color = c, text_size = size.small, text_halign = text.align_left)
+        table.cell(stats, 1, i + 1, str.tostring(n), text_color = n < 30 ? color.orange : hdr, text_size = size.small)
+        table.cell(stats, 2, i + 1, n > 0 ? fmtPct(stSum.get(i) / n) : "-", text_color = hdr, text_size = size.small)
+        table.cell(stats, 3, i + 1, n > 0 ? str.tostring(stUp.get(i) * 100.0 / n, "0") + "%" : "-", text_color = hdr, text_size = size.small)
+        table.cell(stats, 4, i + 1, n > 0 ? fmtPct(stAbs.get(i) / n) : "-", text_color = hdr, text_size = size.small)
+    table.cell(stats, 0, 7, "In-sample, this chart only. Orange n = under 30, too few to judge. Compare each row with All bars.", text_color = color.new(color.gray, 0), text_size = size.tiny, text_halign = text.align_left)
+    table.merge_cells(stats, 0, 7, 4, 7)

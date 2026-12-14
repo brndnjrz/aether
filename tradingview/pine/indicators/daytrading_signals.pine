@@ -1,0 +1,387 @@
+//@version=6
+// Aether Day Trading signal cards, ported from aether/analysis/daytrading_signals.py
+// (vwap_signal, momentum_signal, volume_signal, trend_alignment_signal) as wired up by
+// aether/ui/trading/daytrading.py. Thresholds default to aether/config/settings.py.
+//
+// UPDATED 2026-12-11 to match Aether after commit 1bf84b1 (merged in PR #9):
+//   - Volume card: each bar vs the mean volume at the SAME ET clock time over the previous 10
+//     sessions (needs 5; zero-volume bars skipped), like add_volume_baseline(). Falls back to the
+//     20-bar ratio, labeled "20-bar avg", until that history exists. Heavy volume now confirms the
+//     bar's own direction (falling bar = bear); thin volume is neutral, not bear.
+//   - Cards read the last FINISHED bar by default, like Aether now ("Evaluate on last confirmed bar").
+//   - Trend card says "Daily MAs" instead of "Timeframes".
+//   - Aether now warms indicators on about a month of bars; this script keeps a 5-session window
+//     (Pine's 500-bar lookback). EMA/MACD/RSI have converged long before then, so the cards match.
+//
+// How Aether builds the inputs (replicated here):
+//   - VWAP / Momentum / Volume read the LAST row of an intraday fetch run through
+//     calculate_indicators(). The fetch window was period="5d"; since 2026-12-07 it is period="1mo"
+//     (this script still uses 5 sessions, see UPDATED above); 5m/15m are then trimmed to the latest
+//     session (data.price_data.latest_session).
+//     Before that fix 5m/15m used period="1d", which left the cards n/a until mid-session.
+//     Regular hours only (yfinance
+//     default prepost=False). Every indicator is computed over that window only, so this script
+//     recomputes them over the same window on each bar instead of using Pine built-ins over
+//     full chart history:
+//       EMA_20, MACD(12,26,9): pandas ewm(adjust=False), seeded at the first bar of the window
+//       RSI(14): simple rolling mean of gains/losses (not Wilder); a zero average loss gives n/a
+//       VWAP: close-weighted, anchored to the current session (cumulative over the window on daily)
+//       vol_ratio: Volume / 20-bar simple mean of volume (window bars only; now only the fallback)
+//       vol_tod_ratio: Volume / mean volume at the same clock time, prior 10 sessions (min 5)
+//     If the window has fewer than 14 bars, calculate_indicators() returns no indicator columns
+//     at all, so all three cards read n/a (e.g. 15m before ~12:45 ET). That is Aether behavior.
+//   - Trend Alignment compares the intraday price to DAILY SMA_20/50/200 and EMA_50 from a 1y
+//     daily fetch whose last row is today's still-forming daily bar. Replicated without look-ahead:
+//     yesterday's confirmed daily sums/EMA (request.security, [1] + lookahead_on) combined with the
+//     current chart close as today's daily close.
+//   - Since 2026-12-07 the page reads the last finished bar (drop_incomplete_bars) for the cards.
+//     This script does the same by default ("Evaluate on last confirmed bar" on).
+//
+// Exact: all four decision rules, thresholds, fallbacks, value/note text (emoji icons replaced by
+//   plain symbols), RSI/MACD/EMA/VWAP/vol_ratio formulas and their fetch-window warm-up.
+// Approximated: daily EMA_50 seeding (Aether seeds 1y back; Pine ta.ema over full history; the
+//   difference is ~1e-5 relative after 250 bars), the daily-chart fallback window (365 calendar
+//   days), and data-feed differences (TradingView volume vs yfinance consolidated volume).
+//
+// Recommended chart: US stock, 15m (Aether's default interval), also 5m / 30m / 1h; regular
+// trading hours (extended hours off; extended bars are ignored anyway). Turn on
+// "Adjust data for dividends" to match yfinance auto_adjust.
+indicator("Aether Day Trading Signals", shorttitle = "Aether DT", overlay = true, max_bars_back = 500)
+
+// ---------- Inputs (Aether config/settings.py names) ----------
+grpT = "Thresholds (config/settings.py)"
+DT_VWAP_EXTENDED_PCT   = input.float(2.0, "DT_VWAP_EXTENDED_PCT", step = 0.1, group = grpT, tooltip = "|price - VWAP| above this % reads as extended")
+DT_VWAP_AT_PCT         = input.float(0.5, "DT_VWAP_AT_PCT", step = 0.1, group = grpT, tooltip = "Within this % reads as at VWAP")
+DT_VOL_STRONG_RATIO    = input.float(2.0, "DT_VOL_STRONG_RATIO", step = 0.1, group = grpT)
+DT_VOL_ABOVE_AVG_RATIO = input.float(1.5, "DT_VOL_ABOVE_AVG_RATIO", step = 0.1, group = grpT)
+DT_VOL_LOW_RATIO       = input.float(0.5, "DT_VOL_LOW_RATIO", step = 0.1, group = grpT)
+DT_TOD_LOOKBACK        = input.int(10, "Time-of-day volume: sessions", minval = 1, group = grpT, tooltip = "add_volume_baseline(lookback_sessions=10)")
+DT_TOD_MIN_SESSIONS    = input.int(5, "Time-of-day volume: minimum sessions", minval = 1, group = grpT, tooltip = "add_volume_baseline(min_sessions=5); below this the card falls back to the 20-bar ratio")
+
+grpD = "Data window"
+windowMode   = input.string("Auto (match Aether)", "Intraday fetch window", options = ["Auto (match Aether)", "1 session", "5 sessions"], group = grpD, tooltip = "Aether now warms indicators on about 1 month of bars; this script uses 5 sessions (Pine lookback limit), which converges to the same card values. '1 session' reproduces the pre-fix blank-morning behavior.")
+useConfirmed = input.bool(true, "Evaluate on last confirmed bar (Aether reads the last finished bar)", group = grpD)
+adjDividends = input.bool(true, "Dividend-adjust daily MAs (yfinance auto_adjust)", group = grpD)
+
+grpV = "Display"
+showNotes = input.bool(true, "Show note column", group = grpV)
+showVwap  = input.bool(true, "Plot Aether VWAP", group = grpV)
+tablePos  = input.string("top_right", "Table position", options = ["top_right", "top_left", "bottom_right", "bottom_left", "middle_right"], group = grpV)
+textSz    = input.string("small", "Text size", options = ["tiny", "small", "normal"], group = grpV)
+
+// ---------- Session bookkeeping (America/New_York) ----------
+tz = "America/New_York"
+isDaily = timeframe.isdaily
+etMins = (hour(time, tz) - 9) * 60 + (minute(time, tz) - 30)
+bool inRth = isDaily or (timeframe.isintraday and etMins >= 0 and etMins < 390)
+dayKey = year(time, tz) * 10000 + month(time, tz) * 100 + dayofmonth(time, tz)
+
+var int sessCount = 0
+var int lastKey = -1
+if inRth and dayKey != lastKey
+    sessCount += 1
+    lastKey := dayKey
+
+int nSess = windowMode == "1 session" ? 1 : 5   // Auto: every intraday interval uses 5 sessions since the fix
+int winStartSess = sessCount - nSess + 1
+int YEAR_MS = 365 * 86400000
+
+// ---------- Daily inputs for Trend Alignment (no look-ahead) ----------
+dailyTid = adjDividends ? ticker.modify(syminfo.tickerid, adjustment = adjustment.dividends) : syminfo.tickerid
+[pSum19, pSum49, pSum199, pEma50] = request.security(dailyTid, "D", [math.sum(close, 19)[1], math.sum(close, 49)[1], math.sum(close, 199)[1], ta.ema(close, 50)[1]], lookahead = barmerge.lookahead_on)
+
+// ---------- Helpers ----------
+fSigned1(float x) =>
+    x < 0 ? "-" + str.tostring(math.abs(x), "0.0") : "+" + str.tostring(x, "0.0")
+
+fDirLabel(int d) =>
+    d == 1 ? "BULL" : d == -1 ? "BEAR" : "NEUTRAL"
+
+fDirColor(int d) =>
+    d == 1 ? color.new(#26a69a, 0) : d == -1 ? color.new(#ef5350, 0) : color.new(#f9a825, 0)
+
+fCheck(string acc, bool ok, string lbl) =>
+    string item = (ok ? "✓ " : "✗ ") + lbl
+    acc == "" ? item : acc + " | " + item
+
+fSkip(string acc, string lbl) =>
+    acc == "" ? lbl : acc + ", " + lbl
+
+// ---------- Time-of-day volume baseline (add_volume_baseline) ----------
+// Prior sessions only: the average is read BEFORE this bar's volume is stored.
+type TodVols
+    array<float> vols
+
+var map<string, TodVols> todHist = map.new<string, TodVols>()
+string todKey = str.format_time(time, "HH:mm", "America/New_York")
+float todAvg = na
+if timeframe.isintraday and inRth
+    TodVols h = todHist.get(todKey)
+    if not na(h) and h.vols.size() >= DT_TOD_MIN_SESSIONS
+        todAvg := h.vols.avg()
+    if barstate.isconfirmed
+        if na(h)
+            h := TodVols.new(array.new<float>())
+            todHist.put(todKey, h)
+        if volume > 0
+            h.vols.push(volume)
+            if h.vols.size() > DT_TOD_LOOKBACK
+                h.vols.shift()
+
+// ---------- Card state (held across extended-hours bars) ----------
+var int    vwDir = 0
+var string vwVal = "VWAP unavailable"
+var string vwNote = "Not enough session bars to compute VWAP yet"
+var int    moDir = 0
+var string moVal = "Momentum unavailable"
+var string moNote = "RSI, MACD and EMA20 are all still warming up"
+var int    voDir = 0
+var string voVal = "Volume n/a"
+var string voNote = "Not enough bars for a volume average yet"
+var int    trDir = 0
+var string trVal = "Trend n/a"
+var string trNote = "No daily moving averages available"
+float vwapPlot = na
+
+if inRth
+    // Pass 1: find the oldest bar of the fetch window.
+    int oldest = -1
+    for i = 0 to 499
+        if i > bar_index
+            break
+        bool outside = isDaily ? time[i] <= time - YEAR_MS : sessCount[i] < winStartSess
+        if outside
+            break
+        oldest := i
+
+    // Pass 2: recompute calculate_indicators() over the window, oldest to newest.
+    float a20 = 2.0 / 21.0
+    float a12 = 2.0 / 13.0
+    float a26 = 2.0 / 27.0
+    float a9  = 2.0 / 10.0
+    float e20 = na
+    float e12 = na
+    float e26 = na
+    float sig9 = na
+    float prevC = na
+    float pvSum = 0.0
+    float vSum = 0.0
+    int k = 0
+    array<float> gains = array.new<float>()
+    array<float> losses = array.new<float>()
+    array<float> vols = array.new<float>()
+    for i = oldest to 0
+        if inRth[i]
+            float c = close[i]
+            float v = volume[i]
+            if k == 0
+                e20 := c
+                e12 := c
+                e26 := c
+                sig9 := 0.0
+            else
+                e20 := a20 * c + (1.0 - a20) * e20
+                e12 := a12 * c + (1.0 - a12) * e12
+                e26 := a26 * c + (1.0 - a26) * e26
+                sig9 := a9 * (e12 - e26) + (1.0 - a9) * sig9
+                float d = c - prevC
+                gains.push(math.max(d, 0.0))
+                losses.push(math.max(-d, 0.0))
+                if gains.size() > 14
+                    gains.shift()
+                    losses.shift()
+            vols.push(v)
+            if vols.size() > 20
+                vols.shift()
+            if isDaily or sessCount[i] == sessCount
+                pvSum += c * v
+                vSum += v
+            prevC := c
+            k += 1
+
+    bool haveInd = k >= 14
+    float price = close
+    float vwapV = haveInd and vSum > 0 ? pvSum / vSum : na
+    float rsiV = na
+    if haveInd and k >= 15
+        float avgL = losses.avg()
+        rsiV := avgL == 0 ? na : 100.0 - 100.0 / (1.0 + gains.avg() / avgL)
+    float macdV = haveInd ? e12 - e26 : na
+    float sigV  = haveInd ? sig9 : na
+    float emaV  = haveInd ? e20 : na
+    float volAvg = haveInd and k >= 20 ? vols.avg() : na
+    float volRatio = na(volAvg) or volAvg == 0 ? na : volume / volAvg
+    float todRatio = na(todAvg) or todAvg == 0 or volume <= 0 ? na : volume / todAvg
+    float vr = na(todRatio) ? volRatio : todRatio
+    string baseLbl = na(todRatio) ? "20-bar avg" : "same-time avg"
+    int barDir = close > open ? 1 : close < open ? -1 : 0
+    vwapPlot := vwapV
+
+    // vwap_signal
+    if na(vwapV) or vwapV <= 0
+        vwDir := 0
+        vwVal := "VWAP unavailable"
+        vwNote := "Not enough session bars to compute VWAP yet"
+    else
+        float dev = (price - vwapV) / vwapV * 100.0
+        if dev > DT_VWAP_EXTENDED_PCT
+            vwDir := -1
+            vwNote := "Extended above VWAP — mean reversion risk"
+        else if dev < -DT_VWAP_EXTENDED_PCT
+            vwDir := 1
+            vwNote := "Extended below VWAP — potential bounce zone"
+        else if math.abs(dev) < DT_VWAP_AT_PCT
+            vwDir := 0
+            vwNote := "At VWAP — watch for directional breakout"
+        else if dev > 0
+            vwDir := 1
+            vwNote := "Above VWAP — buyers in control"
+        else
+            vwDir := -1
+            vwNote := "Below VWAP — sellers in control"
+        vwVal := fSigned1(dev) + "% vs VWAP ($" + str.tostring(vwapV, "0.00") + ")"
+
+    // momentum_signal
+    int nVotes = 0
+    int bullVotes = 0
+    if not na(rsiV)
+        nVotes += 1
+        bullVotes += rsiV > 50 ? 1 : 0
+    bool macdBull = not na(macdV) and not na(sigV) and macdV > sigV
+    if not na(macdV) and not na(sigV)
+        nVotes += 1
+        bullVotes += macdBull ? 1 : 0
+    bool aboveEma = not na(emaV) and price > emaV
+    if not na(emaV)
+        nVotes += 1
+        bullVotes += aboveEma ? 1 : 0
+    if nVotes == 0
+        moDir := 0
+        moVal := "Momentum unavailable"
+        moNote := "RSI, MACD and EMA20 are all still warming up"
+    else
+        moDir := bullVotes * 3 >= nVotes * 2 ? 1 : bullVotes == 0 ? -1 : 0
+        moVal := str.tostring(bullVotes) + "/" + str.tostring(nVotes) + " Bullish Signals"
+        moNote := (na(rsiV) ? "RSI n/a" : "RSI " + str.tostring(rsiV, "0")) + " | MACD " + (macdBull ? "▲" : "▼") + " | " + (aboveEma ? "Above" : "Below") + " EMA20"
+
+    // volume_signal (time-of-day baseline, read with the bar's direction)
+    if na(vr)
+        voDir := 0
+        voVal := "Volume n/a"
+        voNote := "Not enough history for a volume baseline yet"
+    else
+        voVal := str.tostring(vr, "0.0") + "x " + baseLbl
+        if vr > DT_VOL_ABOVE_AVG_RATIO
+            string strength = vr > DT_VOL_STRONG_RATIO ? "Heavy" : "Above-average"
+            if barDir == 1
+                voDir := 1
+                voNote := strength + " volume on a rising bar — buyers in control"
+            else if barDir == -1
+                voDir := -1
+                voNote := strength + " volume on a falling bar — sellers in control"
+            else
+                voDir := 0
+                voNote := strength + " volume, but the bar went nowhere"
+        else if vr < DT_VOL_LOW_RATIO
+            voDir := 0
+            voNote := "Thin volume — moves are less reliable"
+        else
+            voDir := 0
+            voNote := "Normal volume — no edge from volume alone"
+
+    // trend_alignment_signal (daily MAs including today's forming daily bar)
+    float sma20 = na(pSum19) ? na : (pSum19 + price) / 20.0
+    float sma50 = na(pSum49) ? na : (pSum49 + price) / 50.0
+    float sma200 = na(pSum199) ? na : (pSum199 + price) / 200.0
+    float a50 = 2.0 / 51.0
+    float ema50 = na(pEma50) ? na : a50 * price + (1.0 - a50) * pEma50
+    int nChk = 0
+    int score = 0
+    string chk = ""
+    string skipped = ""
+    if not na(sma20)
+        nChk += 1
+        score += price > sma20 ? 1 : 0
+        chk := fCheck(chk, price > sma20, "20MA")
+    else
+        skipped := fSkip(skipped, "20MA")
+    if not na(sma50)
+        nChk += 1
+        score += price > sma50 ? 1 : 0
+        chk := fCheck(chk, price > sma50, "50MA")
+    else
+        skipped := fSkip(skipped, "50MA")
+    if not na(sma200)
+        nChk += 1
+        score += price > sma200 ? 1 : 0
+        chk := fCheck(chk, price > sma200, "200MA")
+    else
+        skipped := fSkip(skipped, "200MA")
+    if not na(ema50)
+        nChk += 1
+        score += price > ema50 ? 1 : 0
+        chk := fCheck(chk, price > ema50, "EMA50")
+    else
+        skipped := fSkip(skipped, "EMA50")
+    if nChk == 0
+        trDir := 0
+        trVal := "Trend n/a"
+        trNote := "No daily moving averages available"
+    else
+        string frac = str.tostring(score) + "/" + str.tostring(nChk)
+        if score == nChk
+            trDir := 1
+            trVal := "All Daily MAs Aligned ↑"
+        else if score == 0
+            trDir := -1
+            trVal := "All Daily MAs Aligned ↓"
+        else if score >= nChk - 1
+            trDir := 1
+            trVal := frac + " Daily MAs Bullish"
+        else if score <= 1
+            trDir := -1
+            trVal := frac + " Daily MAs Bullish"
+        else
+            trDir := 0
+            trVal := frac + " Mixed Alignment"
+        trNote := skipped == "" ? chk : chk + " | skipped (no data): " + skipped
+
+plot(showVwap ? vwapPlot : na, "Aether VWAP", color = color.new(#ff9800, 0), linewidth = 2, style = plot.style_linebr)
+
+// ---------- Table ----------
+bool showPrev = useConfirmed and barstate.isrealtime and not barstate.isconfirmed
+int off = showPrev ? 1 : 0
+
+var table panel = na
+if barstate.islast
+    if na(panel)
+        tPos = tablePos == "top_left" ? position.top_left : tablePos == "bottom_right" ? position.bottom_right : tablePos == "bottom_left" ? position.bottom_left : tablePos == "middle_right" ? position.middle_right : position.top_right
+        panel := table.new(tPos, 4, 5, bgcolor = color.new(#131722, 10), border_color = color.new(#434651, 0), border_width = 1, frame_color = color.new(#434651, 0), frame_width = 1)
+    sz = textSz == "tiny" ? size.tiny : textSz == "normal" ? size.normal : size.small
+    hdr = color.new(#d1d4dc, 0)
+    txt = color.new(#d1d4dc, 0)
+    panel.cell(0, 0, "Signal" + (showPrev ? " (prev bar)" : ""), text_color = hdr, text_size = sz, text_halign = text.align_left)
+    panel.cell(1, 0, "State", text_color = hdr, text_size = sz)
+    panel.cell(2, 0, "Value", text_color = hdr, text_size = sz, text_halign = text.align_left)
+    panel.cell(3, 0, showNotes ? "Note" : "", text_color = hdr, text_size = sz, text_halign = text.align_left)
+
+    array<string> names = array.from("VWAP Signal", "Momentum", "Volume", "Trend Alignment")
+    array<int> dirs = array.from(vwDir[off], moDir[off], voDir[off], trDir[off])
+    array<string> vals = array.from(vwVal[off], moVal[off], voVal[off], trVal[off])
+    array<string> notes = array.from(vwNote[off], moNote[off], voNote[off], trNote[off])
+    for r = 0 to 3
+        int d = dirs.get(r)
+        panel.cell(0, r + 1, names.get(r), text_color = txt, text_size = sz, text_halign = text.align_left)
+        panel.cell(1, r + 1, fDirLabel(d), text_color = color.white, bgcolor = fDirColor(d), text_size = sz)
+        panel.cell(2, r + 1, vals.get(r), text_color = fDirColor(d), text_size = sz, text_halign = text.align_left)
+        panel.cell(3, r + 1, showNotes ? notes.get(r) : "", text_color = txt, text_size = sz, text_halign = text.align_left)
+
+// ---------- Alerts (use "Once Per Bar Close" to alert on confirmed bars only) ----------
+alertcondition(vwDir == 1 and vwDir[1] != 1, "VWAP turns bull", "Aether DT {{ticker}}: VWAP card turned BULL")
+alertcondition(vwDir == -1 and vwDir[1] != -1, "VWAP turns bear", "Aether DT {{ticker}}: VWAP card turned BEAR")
+alertcondition(moDir == 1 and moDir[1] != 1, "Momentum turns bull", "Aether DT {{ticker}}: Momentum card turned BULL")
+alertcondition(moDir == -1 and moDir[1] != -1, "Momentum turns bear", "Aether DT {{ticker}}: Momentum card turned BEAR")
+alertcondition(voDir == 1 and voDir[1] != 1, "Volume turns bull", "Aether DT {{ticker}}: Volume card turned BULL")
+alertcondition(voDir == -1 and voDir[1] != -1, "Volume turns bear", "Aether DT {{ticker}}: Volume card turned BEAR")
+alertcondition(trDir == 1 and trDir[1] != 1, "Trend Alignment turns bull", "Aether DT {{ticker}}: Trend Alignment card turned BULL")
+alertcondition(trDir == -1 and trDir[1] != -1, "Trend Alignment turns bear", "Aether DT {{ticker}}: Trend Alignment card turned BEAR")

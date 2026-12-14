@@ -1,0 +1,111 @@
+//@version=6
+// Harry Sharp two-candle v1. Spec: Harry-Sharp-Rule-Spec.md, locked 2026-12-06. Row numbers refer to spec section 5.
+// Run 2026-12-06 on AMEX:SPY 5m, tune segment gated in-script (Deep Backtesting not on plan): 0 trades.
+strategy("Harry Sharp two-candle v1", overlay=true, process_orders_on_close=true, initial_capital=5000000, default_qty_type=strategy.fixed, default_qty_value=1, commission_type=strategy.commission.cash_per_contract, commission_value=0.005, slippage=1, pyramiding=0, margin_long=0, margin_short=0)
+
+nBars       = input.int(4, "1 Range length N")
+rangeAtrMax = input.float(1.5, "3 Max range height x ATR")
+minCounter  = input.int(2, "4 Min counter-direction bars in range")
+bMaxFrac    = input.float(0.5, "6 Max breakout candle size / range height")
+bBodyFrac   = input.float(0.5, "7 Min breakout body / candle size")
+wickAtr     = input.float(0.25, "8 Min wick x ATR")
+expiryBars  = input.int(3, "11 Order expiry bars after W")
+fillEndMins = input.int(60, "14 Fills only in bars starting before 09:30 + this")
+useBias     = input.bool(true, "17 Bias filter")
+allowShort  = input.bool(true, "18 Shorts (mirror)")
+riskDollars = input.float(100, "Risk per trade in $ (profit / this = R)")
+tradeFrom   = input.time(timestamp("2026-06-01T00:00:00-04:00"), "Segment start")
+tradeTo     = input.time(timestamp("2026-10-01T00:00:00-04:00"), "Segment end (exclusive)")
+
+tz = "America/New_York"
+mins = (hour(time, tz) - 9) * 60 + (minute(time, tz) - 30)
+inSession = mins >= 0 and mins < 390
+newDay = na(time[1]) or dayofmonth(time, tz) != dayofmonth(time[1], tz)
+lastBar = session.islastbar_regular or mins == 385
+tick = syminfo.mintick
+atr = ta.atr(14)
+inSegment = time >= tradeFrom and time < tradeTo
+
+dUp  = request.security(syminfo.tickerid, "D", close[1] > open[1], lookahead=barmerge.lookahead_on)
+dDn  = request.security(syminfo.tickerid, "D", close[1] < open[1], lookahead=barmerge.lookahead_on)
+h4Up = request.security(syminfo.tickerid, "240", close[1] > open[1], lookahead=barmerge.lookahead_on)
+h4Dn = request.security(syminfo.tickerid, "240", close[1] < open[1], lookahead=barmerge.lookahead_on)
+
+float rTop = na
+float rBot = na
+int bears = 0
+int bulls = 0
+for i = 2 to nBars + 1
+    bt = math.max(open[i], close[i])
+    bb = math.min(open[i], close[i])
+    rTop := na(rTop) ? bt : math.max(rTop, bt)
+    rBot := na(rBot) ? bb : math.min(rBot, bb)
+    bears += close[i] < open[i] ? 1 : 0
+    bulls += close[i] > open[i] ? 1 : 0
+rH = rTop - rBot
+a = atr[1]
+bRange = high[1] - low[1]
+
+var bool done = false
+var bool pending = false
+var int pDir = 0
+var float pEdge = na
+var int pBars = 0
+var int prevTrades = 0
+
+if newDay
+    if pending
+        strategy.cancel("L")
+        strategy.cancel("S")
+    done := false
+    pending := false
+
+totalTrades = strategy.closedtrades + strategy.opentrades
+if totalTrades > prevTrades
+    pending := false
+    done := true
+prevTrades := totalTrades
+
+if pending
+    pBars += 1
+    invalid = pDir == 1 ? close <= pEdge : close >= pEdge
+    if pBars >= expiryBars or invalid or mins + 5 >= fillEndMins
+        strategy.cancel(pDir == 1 ? "L" : "S")
+        pending := false
+
+canPlace = inSegment and inSession and not newDay and mins >= (nBars + 1) * 5 and mins + 5 < fillEndMins and not done and not pending and strategy.position_size == 0 and rH > 0 and rH <= rangeAtrMax * a
+
+longSetup = canPlace and bears >= minCounter and close[1] > rTop and close[1] > open[1] and bRange <= bMaxFrac * rH and (close[1] - open[1]) >= bBodyFrac * bRange and (math.min(open, close) - low) >= wickAtr * a and close > rTop and high <= high[1] and low >= low[1] and (not useBias or (dUp and h4Up))
+
+shortSetup = allowShort and canPlace and bulls >= minCounter and close[1] < rBot and close[1] < open[1] and bRange <= bMaxFrac * rH and (open[1] - close[1]) >= bBodyFrac * bRange and (high - math.max(open, close)) >= wickAtr * a and close < rBot and low >= low[1] and high <= high[1] and (not useBias or (dDn and h4Dn))
+
+if longSetup
+    ePx = high[1] + tick
+    sPx = low[1] - tick
+    r = ePx - sPx
+    q = math.floor(riskDollars / r)
+    if q >= 1
+        strategy.entry("L", strategy.long, qty=q, stop=ePx, comment="long")
+        strategy.exit("XL", "L", stop=sPx, limit=ePx + r, comment_profit="target", comment_loss="stop")
+        pending := true
+        pDir := 1
+        pEdge := rTop
+        pBars := 0
+else if shortSetup
+    ePx = low[1] - tick
+    sPx = high[1] + tick
+    r = sPx - ePx
+    q = math.floor(riskDollars / r)
+    if q >= 1
+        strategy.entry("S", strategy.short, qty=q, stop=ePx, comment="short")
+        strategy.exit("XS", "S", stop=sPx, limit=ePx - r, comment_profit="target", comment_loss="stop")
+        pending := true
+        pDir := -1
+        pEdge := rBot
+        pBars := 0
+
+if strategy.position_size != 0 and lastBar
+    strategy.close_all(comment="session_end")
+
+plotshape(longSetup, "Long setup (W bar)", shape.triangleup, location.belowbar, color.green)
+plotshape(shortSetup, "Short setup (W bar)", shape.triangledown, location.abovebar, color.red)

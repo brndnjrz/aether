@@ -8,7 +8,7 @@ Optional engulfing filters (CandleFilters, all off by default, so the default
 result is unchanged): strict engulfing (no ties), a prior move against the
 pattern, a minimum body in ATR, and a location filter (the pattern must form
 near or beyond the last swing low/high confirmed BEFORE the latest bar).
-They mirror tv_scripts/pine/indicators/candlestick_patterns.pine exactly, so the
+They mirror tradingview/pine/indicators/candlestick_patterns.pine exactly, so the
 Day Trading card and the TradingView indicator agree when set the same way.
 """
 import logging

@@ -220,7 +220,7 @@ def _render_daytrading():
     st.caption("Trend Alignment always compares against daily MAs — it's the swing-trend backdrop regardless of the intraday interval selected above.")
 
     # Optional engulfing filters; the same switches as the TradingView candlestick indicator
-    # (tv_scripts/pine/indicators/candlestick_patterns.pine). Defaults: config/settings.py CANDLE_*.
+    # (tradingview/pine/indicators/candlestick_patterns.pine). Defaults: config/settings.py CANDLE_*.
     base = filters_from_settings()
     with st.expander("Candlestick filters (match the TradingView indicator)", expanded=False):
         fc1, fc2, fc3 = st.columns(3)
