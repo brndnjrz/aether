@@ -675,6 +675,53 @@ def test_every_label_candidate_uses_the_same_band(monkeypatch, intraday_indicato
     )
 
 
+def test_fallback_horizon_leaves_most_of_each_session_labelable():
+    """
+    Labels never cross the close, so an h-bar horizon can only label the first
+    (bars_per_session - h) bars of a session. The old fixed 5-bar fallback left
+    2 of 7 bars at 1h, which starved training below MIN_DIRECTIONAL_SAMPLES.
+    """
+    for interval, spec in INTERVAL_SPECS.items():
+        h = spec["fallback_horizon_bars"]
+        assert h in HORIZON_SEARCH_GRID, f"{interval} fallback {h} is not a searched horizon"
+        labelable = spec["bars_per_session"] - h
+        assert labelable >= spec["bars_per_session"] / 2, (
+            f"{interval} fallback of {h} bars labels only {labelable} of "
+            f"{spec['bars_per_session']} bars per session"
+        )
+
+
+def test_1h_fetches_the_providers_full_hourly_window():
+    """yfinance serves ~730 days of 1h bars; 180 days was too thin to train on."""
+    assert INTERVAL_SPECS["1h"]["max_period"] == "730d"
+
+
+def test_1h_fallback_uses_three_bar_horizon(monkeypatch):
+    """
+    When no searched horizon clears the accuracy floor, 1h falls back to 3 bars,
+    not 5, and that choice yields more training rows than 5 would.
+    """
+    from analysis import intraday_prediction as ip
+    from analysis.indicators import calculate_indicators
+
+    df = calculate_indicators(make_intraday_history(
+        n_sessions=250, bars_per_session=7, interval_minutes=60, seed=5,
+    ))
+    # Force the fallback path regardless of what the synthetic walk scores.
+    monkeypatch.setattr(ip, "_MIN_SEARCH_ACCURACY", 1.01)
+
+    choice = ip.select_intraday_label_scheme(df, "TEST", "1h")
+
+    assert choice["horizon_bars"] == 3
+    assert choice["sigma_multiple"] == ip.SIGMA_MULTIPLE
+    assert len(choice["X"]) >= ip.MIN_DIRECTIONAL_SAMPLES
+
+    _X5, y5, _ = ip.build_intraday_features(
+        df, ticker="TEST", horizon_bars=5, sigma_multiple=ip.SIGMA_MULTIPLE, interval="1h",
+    )
+    assert len(choice["X"]) > int((y5 != 0).sum())
+
+
 def test_fixed_band_keeps_a_usable_share_of_rows_gradeable(intraday_indicators_df):
     """
     The band has to sit near the typical move, not above it. Above it, most
