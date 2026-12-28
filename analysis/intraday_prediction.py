@@ -106,11 +106,20 @@ from sklearn.ensemble import RandomForestClassifier
 # ── Supported intervals ──────────────────────────────────────────────────────
 # bars_per_session is used to scale volatility and normalization windows. Values
 # assume a 6.5-hour regular session (09:30-16:00 ET).
+#
+# max_period is the provider's ceiling for each bar size: yfinance serves ~60
+# days of 5m/15m/30m bars and ~730 days of 1h bars. 1h needs the full 730: with
+# 7 bars a session and labels that never cross the close, 180 days left fewer
+# directional samples than MIN_DIRECTIONAL_SAMPLES.
+#
+# fallback_horizon_bars is the label horizon used when no searched horizon
+# clears _MIN_SEARCH_ACCURACY. It must leave several bars per session that can
+# be labeled (bars_per_session - horizon); 5 bars at 1h leaves only 2 of 7.
 INTERVAL_SPECS: Dict[str, Dict[str, Any]] = {
-    "5m":  {"minutes": 5,  "bars_per_session": 78, "max_period": "60d"},
-    "15m": {"minutes": 15, "bars_per_session": 26, "max_period": "60d"},
-    "30m": {"minutes": 30, "bars_per_session": 13, "max_period": "60d"},
-    "1h":  {"minutes": 60, "bars_per_session": 7,  "max_period": "180d"},
+    "5m":  {"minutes": 5,  "bars_per_session": 78, "max_period": "60d",  "fallback_horizon_bars": 5},
+    "15m": {"minutes": 15, "bars_per_session": 26, "max_period": "60d",  "fallback_horizon_bars": 5},
+    "30m": {"minutes": 30, "bars_per_session": 13, "max_period": "60d",  "fallback_horizon_bars": 5},
+    "1h":  {"minutes": 60, "bars_per_session": 7,  "max_period": "730d", "fallback_horizon_bars": 3},
 }
 DEFAULT_INTERVAL = "15m"
 
@@ -782,7 +791,8 @@ def select_intraday_label_scheme(
     sigma * sqrt(horizon_bars), so retention holds roughly constant across the
     grid rather than drifting with it.
 
-    Falls back to 5 bars if nothing clears _MIN_SEARCH_ACCURACY.
+    Falls back to the interval's fallback_horizon_bars (5, or 3 at 1h) if
+    nothing clears _MIN_SEARCH_ACCURACY.
     """
     candidates: List[Dict[str, Any]] = []
     best: Optional[Dict[str, Any]] = None
@@ -852,8 +862,9 @@ def select_intraday_label_scheme(
             "select_intraday_label_scheme: %s no candidate cleared %.2f — using defaults",
             ticker, _MIN_SEARCH_ACCURACY,
         )
+        fallback_h = INTERVAL_SPECS[interval]["fallback_horizon_bars"]
         X, y, info = build_intraday_features(
-            df, ticker=ticker, horizon_bars=5, sigma_multiple=SIGMA_MULTIPLE,
+            df, ticker=ticker, horizon_bars=fallback_h, sigma_multiple=SIGMA_MULTIPLE,
             interval=interval, featured=featured,
         )
         X_dir, y_dir = _filter_directional(X, y)
@@ -861,11 +872,12 @@ def select_intraday_label_scheme(
         if len(X_dir) < MIN_DIRECTIONAL_SAMPLES:
             raise ValueError(
                 f"Only {len(X_dir)} directional samples at the default label scheme "
-                f"(need {MIN_DIRECTIONAL_SAMPLES}). Not enough intraday history."
+                f"({fallback_h} bars; need {MIN_DIRECTIONAL_SAMPLES}). "
+                "Not enough intraday history."
             )
         best = {
-            "horizon_bars": 5,
-            "sigma_multiple": 0.75,
+            "horizon_bars": fallback_h,
+            "sigma_multiple": SIGMA_MULTIPLE,
             "threshold_pct": info["threshold_pct"],
             "_X": X_dir,
             "_y": y_dir,
