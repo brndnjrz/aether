@@ -13,11 +13,13 @@ import streamlit as st
 from config.settings import DEFAULT_TICKER, DEFAULT_WATCHLIST, WATCHLIST_CACHE_TTL, PRICE_CACHE_TTL
 from config.tz import now_et
 from ui.ticker_sync import GLOBAL_KEY, normalize, reconcile_active_ticker
+from ui.watchlist_store import load_watchlist, parse_tickers, save_watchlist
 
 logger = logging.getLogger(__name__)
 
 _WATCHLIST_KEY = "watchlist_tickers"
 _WATCHLIST_TABLE_KEY = "watchlist_table"
+_WATCHLIST_SAVE_FAILED_KEY = "watchlist_save_failed"
 
 
 def active_ticker() -> str:
@@ -64,9 +66,10 @@ def _on_watchlist_select() -> None:
 
 
 def _on_watchlist_edit() -> None:
-    raw = st.session_state.get("watchlist_edit", "")
-    parsed = [normalize(t) for t in raw.replace("\n", ",").split(",")]
-    st.session_state[_WATCHLIST_KEY] = list(dict.fromkeys(t for t in parsed if t)) or list(DEFAULT_WATCHLIST)
+    # An empty box resets to the default list, which is then saved like any edit.
+    tickers = parse_tickers(st.session_state.get("watchlist_edit", "")) or list(DEFAULT_WATCHLIST)
+    st.session_state[_WATCHLIST_KEY] = tickers
+    st.session_state[_WATCHLIST_SAVE_FAILED_KEY] = not save_watchlist(tickers)
 
 
 def _render_ai_status() -> None:
@@ -82,7 +85,8 @@ def _render_ai_status() -> None:
 
 
 def render_sidebar() -> None:
-    st.session_state.setdefault(_WATCHLIST_KEY, list(DEFAULT_WATCHLIST))
+    if _WATCHLIST_KEY not in st.session_state:
+        st.session_state[_WATCHLIST_KEY] = load_watchlist()
     with st.sidebar:
         st.markdown(
             '<div class="aeth-brand">AETHER<span>research desk</span></div>',
@@ -115,7 +119,10 @@ def render_sidebar() -> None:
                 "Tickers (comma separated)", value=", ".join(tickers), key="watchlist_edit",
                 on_change=_on_watchlist_edit, label_visibility="collapsed",
             )
-            st.caption("Kept for this browser session.")
+            if st.session_state.get(_WATCHLIST_SAVE_FAILED_KEY):
+                st.caption(":orange[Couldn't save; kept for this browser session only.]")
+            else:
+                st.caption("Edits are saved: reloads and restarts keep them. Clear the box to reset to the default.")
 
         st.divider()
         _render_ai_status()

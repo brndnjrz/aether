@@ -32,7 +32,8 @@ NEWS_CACHE_TTL = 900        # 15 minutes
 
 # UI shell (ui/shell.py, ui/charts.py)
 DEFAULT_TICKER = "SPY"
-DEFAULT_WATCHLIST = ["SPY", "QQQ", "IWM", "AAPL", "NVDA", "MSFT", "TSLA", "AMD"]
+# Starting list when storage/watchlist.json is missing (ui/watchlist_store.py); edits are saved there.
+DEFAULT_WATCHLIST = ["SPY", "AAPL", "NVDA", "TSLA", "ARKQ", "KSTR", "FLJH", "FXAIX"]
 WATCHLIST_CACHE_TTL = 60        # sidebar quotes; 1-day bars, so a minute is plenty
 # Default panes for the multi-timeframe grid, by layout size.
 CHART_GRID_DEFAULTS = {

@@ -157,3 +157,65 @@ def test_pane_title_is_a_plotly_title_with_room_reserved(synthetic_indicators_df
     assert "<b>1D</b>" in fig.layout.title.text
     assert fig.layout.margin.t >= 30  # space reserved above the plot
     assert fig.layout.legend.yanchor == "top"  # legend inside the plot, not over the title
+
+
+# ── Saved watchlist (ui/watchlist_store.py) ─────────────────────────────────
+
+import json  # noqa: E402
+
+import config.settings as _settings  # noqa: E402
+from ui.watchlist_store import (  # noqa: E402
+    load_watchlist, parse_tickers, save_watchlist, watchlist_path,
+)
+
+
+def test_watchlist_file_is_in_the_isolated_test_storage():
+    # The autouse _isolate_storage fixture repoints settings.STORAGE_DIR; the
+    # path is resolved at call time, so tests never touch the real storage/.
+    from pathlib import Path
+
+    real_storage = (Path(__file__).resolve().parent.parent / "storage").resolve()
+    assert watchlist_path().parent == Path(_settings.STORAGE_DIR)
+    assert real_storage not in watchlist_path().resolve().parents
+
+
+def test_no_saved_file_gives_the_default():
+    assert not watchlist_path().exists()
+    assert load_watchlist() == list(_settings.DEFAULT_WATCHLIST)
+
+
+def test_save_then_load_round_trip_keeps_order():
+    assert save_watchlist(["fxaix", "SPY", "kstr"])
+    assert load_watchlist() == ["FXAIX", "SPY", "KSTR"]
+    data = json.loads(watchlist_path().read_text())
+    assert data["tickers"] == ["FXAIX", "SPY", "KSTR"] and "updated_at" in data
+    assert not watchlist_path().with_suffix(".json.tmp").exists()
+
+
+def test_parse_cleans_text_and_keeps_yahoo_symbols():
+    raw = " spy, aapl\nSPY,, brk-b, ^vix, es=f, not a ticker!, "
+    assert parse_tickers(raw) == ["SPY", "AAPL", "BRK-B", "^VIX", "ES=F"]
+
+
+def test_corrupt_or_empty_file_falls_back_without_raising():
+    path = watchlist_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json")
+    assert load_watchlist() == list(_settings.DEFAULT_WATCHLIST)
+    path.write_text(json.dumps({"tickers": []}))
+    assert load_watchlist() == list(_settings.DEFAULT_WATCHLIST)
+    path.write_text(json.dumps({"tickers": "SPY"}))  # wrong type
+    assert isinstance(load_watchlist(), list)
+
+
+def test_a_bare_list_is_accepted_for_hand_edits():
+    path = watchlist_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('["nvda", "tsla"]')
+    assert load_watchlist() == ["NVDA", "TSLA"]
+
+
+def test_failed_save_returns_false(tmp_path):
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("x")  # a file where the folder should be
+    assert save_watchlist(["SPY"], path=blocker / "watchlist.json") is False
