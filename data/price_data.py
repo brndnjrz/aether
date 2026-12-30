@@ -16,6 +16,23 @@ def _is_fresh(entry: dict, ttl: int) -> bool:
     return (time.time() - entry["ts"]) < ttl
 
 
+def _drop_empty_rows(df: pd.DataFrame, ticker: str = "") -> pd.DataFrame:
+    """
+    Drop rows with no Close. Yahoo sometimes returns a row for a session with
+    no prices (seen for SPY daily on 2026-12-29, after the close, later filled
+    in). Every caller read df.iloc[-1] as the latest bar, so one empty row
+    turned the Day Trading stop and target into "$nan" and broke chart headers.
+    A bar with no Close is not a bar; nothing can use it.
+    """
+    if df is None or df.empty or "Close" not in df.columns:
+        return df
+    keep = df["Close"].notna()
+    if not keep.all():
+        logger.info(f"Dropped {int((~keep).sum())} row(s) with no Close for {ticker}: "
+                    f"{list(df.index[~keep].astype(str))}")
+    return df[keep]
+
+
 def get_price_history(
     ticker: str,
     period: str = "1y",
@@ -30,7 +47,7 @@ def get_price_history(
 
     try:
         t = yf.Ticker(ticker)
-        df = t.history(period=period, interval=interval, auto_adjust=True)
+        df = _drop_empty_rows(t.history(period=period, interval=interval, auto_adjust=True), ticker)
         if df.empty:
             logger.warning(f"No price data for {ticker}")
             return None
@@ -156,11 +173,11 @@ def get_multi_price_history(
             # group_by="ticker" still returns MultiIndex columns for a
             # single-element list — slice it the same way the multi-ticker
             # branch does so callers always get flat OHLCV columns.
-            result[t] = raw[t].dropna(how="all") if t in raw.columns.get_level_values(0) else raw
+            result[t] = _drop_empty_rows(raw[t].dropna(how="all"), t) if t in raw.columns.get_level_values(0) else raw
         else:
             for t in tickers:
                 if t in raw.columns.get_level_values(0):
-                    result[t] = raw[t].dropna(how="all")
+                    result[t] = _drop_empty_rows(raw[t].dropna(how="all"), t)
         _cache[key] = {"data": result, "ts": time.time()}
         return result
     except Exception as e:

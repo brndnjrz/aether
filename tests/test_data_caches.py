@@ -40,6 +40,34 @@ def test_cached_price_history_is_a_copy(fake_yf):
     assert _FakeTicker.calls == 1  # still served from cache
 
 
+class _GapTicker(_FakeTicker):
+    """Yahoo's empty session row: the date is there, the prices are not."""
+
+    def history(self, period="1y", interval="1d", **kwargs):
+        df = super().history(period, interval).astype(float)
+        df.loc[df.index[-1], ["Open", "High", "Low", "Close"]] = float("nan")
+        return df
+
+
+def test_rows_with_no_close_are_dropped(fake_yf, monkeypatch):
+    monkeypatch.setattr(fake_yf.yf, "Ticker", _GapTicker)
+    df = fake_yf.get_price_history("ZZ", period="3mo")
+    assert len(df) == 39
+    assert df["Close"].notna().all()
+    assert df["Close"].iloc[-1] == 38  # the last real bar is the latest one
+
+
+def test_all_empty_history_is_none(fake_yf, monkeypatch):
+    class _AllEmpty(_FakeTicker):
+        def history(self, period="1y", interval="1d", **kwargs):
+            df = super().history(period, interval).astype(float)
+            df["Close"] = float("nan")
+            return df
+
+    monkeypatch.setattr(fake_yf.yf, "Ticker", _AllEmpty)
+    assert fake_yf.get_price_history("ZZ", period="3mo") is None
+
+
 def test_ttl_is_honoured(fake_yf, monkeypatch):
     fake_yf.get_price_history("ZZ", period="3mo", ttl=60)
     t0 = fake_yf._cache["ZZ_3mo_1d"]["ts"]
