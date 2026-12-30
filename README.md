@@ -81,7 +81,7 @@ Not a brokerage. Doesn't execute trades. Not financial advice.
 | **Strategy Lab** (`pages/strategy_lab.py`) | **ORBC** (Opening Range Breakout Confirmation: requires a 2nd consecutive close outside the opening range before signalling, in `analysis/orbc_strategy.py`) with a Live Scanner and Backtest sub-tab, plus a read-only **Intraday Predictions** reference panel (latest saved intraday prediction per interval, so it can be checked without leaving this page) |
 | **Model Lab** (`pages/model_lab.py`) | Read-only track record for both models. **Horizon Scoreboard** (which horizon to trade, with a horizon×expiry net-edge grid), agreement backtest, precision/recall/F1/calibration, accuracy-over-time, why-it-was-wrong failure analysis, 4-model comparison, version history with rollback, retrain triggers. Reads what Trading Desk logged; the **Prediction Improvement Engine** (see [AI & ML Model Overview](#ai--ml-model-overview)) |
 
-**One ticker drives everything.** The sidebar's Active ticker box (and its watchlist, click a row to switch) feeds every page and section. Typing a ticker into any section's own box makes it the active one everywhere. Navigation is a single bar across the top.
+**One ticker drives everything.** The sidebar's Active ticker box (and its watchlist, click a row to switch) feeds every page and section. Watchlist edits are saved to `storage/watchlist.json` (local only), so they survive reloads and restarts; clearing the list resets it to `DEFAULT_WATCHLIST` in `config/settings.py`. Typing a ticker into any section's own box makes it the active one everywhere. Navigation is a single bar across the top.
 
 Every Analyze click, options view, and prediction on the Trading Desk logs to a local activity log — later surfaced by Options Log's "what were you looking at" picker and Command Center's Recent Activity feed.
 
@@ -384,6 +384,7 @@ aether/
 │   └── model_lab.py          # Model Lab — read-only prediction performance dashboard (Prediction Improvement Engine)
 ├── ui/
 │   ├── shell.py              # Sidebar (active ticker, watchlist, AI status), market tape, page_header
+│   ├── watchlist_store.py    # Saves/loads the sidebar watchlist (storage/watchlist.json); Streamlit-free
 │   ├── charts.py             # Multi-timeframe chart grid, rendered in st.fragment
 │   ├── chart_figures.py      # Streamlit-free figure building (gap removal, overlays) — tested offline
 │   ├── ticker_sync.py        # One active ticker across pages — Streamlit-free, tested offline
